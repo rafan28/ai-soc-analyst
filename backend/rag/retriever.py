@@ -100,10 +100,20 @@ def get_retriever() -> PlaybookRetriever:
 
 
 def retrieve_playbooks(threats: List[dict], top_k: int = 5) -> List[Dict]:
-    """Retrieve the most relevant IR playbook excerpts for a list of detected threats."""
+    """
+    Retrieve the most relevant IR playbook excerpts for detected threats.
+    Only includes technique-specific playbooks whose MITRE technique actually matches
+    a detected threat (always allowing general triage playbooks).
+    """
     if not threats:
         return []
 
+    detected_mitre = {
+        t.get("mitre_id")
+        for t in threats
+        if t.get("mitre_id") and t.get("mitre_id") != "Unknown"
+    }
+    has_compromise_or_travel = "T1078" in detected_mitre
     query_parts = []
     for t in threats:
         for field in ("threat", "mitre_id", "mitre_name", "mitre_tactic", "details"):
@@ -113,4 +123,26 @@ def retrieve_playbooks(threats: List[dict], top_k: int = 5) -> List[Dict]:
     query = " ".join(query_parts)
 
     retriever = get_retriever()
-    return retriever.retrieve(query, top_k=top_k)
+    candidates = retriever.retrieve(query, top_k=top_k + 4)
+
+    filtered: List[Dict] = []
+    for src in candidates:
+        src_mid = src.get("mitre_id")
+        # Always allow general NIST triage playbook or matching MITRE ID / parent technique
+        is_general = src_mid is None
+        matches_mitre = bool(
+            src_mid
+            and (
+                src_mid in detected_mitre
+                or any(dm.startswith(src_mid) or src_mid.startswith(dm) for dm in detected_mitre)
+            )
+        )
+        # Never cite t1595_002 vulnerability scanning unless T1595.002 was actually detected
+        if src.get("source_file") == "t1595_002_vuln_scanning.md" and "T1595.002" not in detected_mitre:
+            continue
+        if is_general or matches_mitre or (has_compromise_or_travel and src_mid == "T1078"):
+            filtered.append(src)
+        if len(filtered) >= top_k:
+            break
+
+    return filtered

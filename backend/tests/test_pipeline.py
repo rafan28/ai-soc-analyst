@@ -145,3 +145,62 @@ def test_api_upload_validation_and_non_utf8():
     # Path traversal blocked -> 400
     resp = client.post("/analyze/sample/..%2FREADME.md")
     assert resp.status_code in (400, 404)
+
+
+def test_parser_expands_message_repeated_lines():
+    lines = [
+        "Dec 10 07:13:43 LabSZ sshd[24227]: Failed password for root from 5.36.59.76 port 42393 ssh2",
+        "Dec 10 07:13:56 LabSZ sshd[24227]: message repeated 5 times: [ Failed password for root from 5.36.59.76 port 42393 ssh2]",
+    ]
+    events = parse_linux_auth_lines(lines, default_year=2026)
+    failed = [e for e in events if e["event"] == "failed_login" and e["ip"] == "5.36.59.76"]
+    assert len(failed) == 6
+    assert events[0]["year_assumed"] is True
+
+
+def test_parser_handles_leading_spaces_in_username():
+    lines = [
+        "Dec 10 08:24:32 LabSZ sshd[24361]: Invalid user  0101 from 5.188.10.180",
+        "Dec 10 08:24:35 LabSZ sshd[24361]: Failed password for invalid user  0101 from 5.188.10.180 port 36279 ssh2",
+    ]
+    events = parse_linux_auth_lines(lines, default_year=2026)
+    assert events[0]["event"] == "invalid_user"
+    assert events[0]["user"] == "0101"
+    assert events[1]["event"] == "failed_login"
+    assert events[1]["user"] == "0101"
+    assert events[1]["ip"] == "5.188.10.180"
+
+
+def test_preauth_close_ignored_when_same_pid_logged_auth():
+    lines = [
+        # 5 auth-attempt PIDs followed by their own [preauth] closes -> NOT probing!
+        *[
+            line
+            for i in range(5)
+            for line in (
+                f"Dec 10 08:24:3{i} LabSZ sshd[{100 + i}]: Failed password for invalid user admin from 5.188.10.180 port 4000{i} ssh2",
+                f"Dec 10 08:24:3{i} LabSZ sshd[{100 + i}]: Connection closed by 5.188.10.180 [preauth]",
+            )
+        ],
+        # 5 pure unauthenticated [preauth] disconnects with unique PIDs -> IS probing!
+        *[
+            f"Dec 10 09:00:0{i} LabSZ sshd[{200 + i}]: Connection closed by 198.51.100.77 [preauth]"
+            for i in range(5)
+        ],
+    ]
+    events = parse_linux_auth_lines(lines, default_year=2026)
+    probing = detect_vulnerability_scanning(events)
+    probing_ips = {t["ip"] for t in probing}
+    assert "5.188.10.180" not in probing_ips
+    assert "198.51.100.77" in probing_ips
+
+
+def test_report_verdict_flags_likely_compromise_when_bruteforce_succeeds(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    resp = client.post("/analyze/sample/test_logs.log")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "LIKELY COMPROMISE" in data["ai_report"]
+    assert "185.220.101.5" in data["ai_report"]
+    assert "root" in data["ai_report"]
+    assert any(t["threat"] == "Brute Force Compromise" for t in data["threats"])

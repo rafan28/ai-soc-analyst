@@ -28,6 +28,8 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
     facts = {
         "first_ts": "Unknown",
         "last_ts": "Unknown",
+        "year_assumed": False,
+        "assumed_year": None,
         "hosts": [],
         "accepted_logins": [],
         "all_failed_ips": [],
@@ -48,10 +50,14 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
         host = ev.get("host")
         if host and host != "unknown":
             hosts.add(host)
+        if ev.get("year_assumed"):
+            facts["year_assumed"] = True
         ts = ev.get("timestamp", "Unknown")
         dt = parse_timestamp_to_dt(ts)
         if dt is not None:
             parsed_dts.append((dt, ts, ev))
+            if ev.get("year_assumed") and facts["assumed_year"] is None:
+                facts["assumed_year"] = dt.year
 
         etype = ev.get("event")
         ip = ev.get("ip")
@@ -195,12 +201,17 @@ def build_deterministic_report(
     ml_count = sum(1 for t in threats if t.get("detection_source") == "ml_isolation_forest")
     max_risk = max((t.get("risk_score", 0) for t in threats), default=0)
 
+    year_note = (
+        f" *(year `{facts['assumed_year']}` assumed — syslog timestamps omit the year)*"
+        if facts["year_assumed"] and facts["assumed_year"]
+        else ""
+    )
     out: List[str] = [
         "## Executive Summary",
         "",
         f"**Verdict:** {verdict}",
         "",
-        f"- **Time Window:** `{facts['first_ts']}` → `{facts['last_ts']}`",
+        f"- **Time Window:** `{facts['first_ts']}` → `{facts['last_ts']}`{year_note}",
         f"- **Target Host(s):** {', '.join(f'`{h}`' for h in facts['hosts']) if facts['hosts'] else '`Unknown`'}",
         f"- **Summary:** **{len(threats)} finding(s)** ({ml_count} ML anomaly alert(s)) across "
         f"**{len(incidents or [])} incident(s)** and **{len(timeline)} timeline event(s)** "
@@ -215,11 +226,16 @@ def build_deterministic_report(
 
     out.extend(["", "## Threat Assessment", ""])
     if incidents:
-        for inc in incidents[:6]:
+        shown_incidents = incidents[:6]
+        for inc in shown_incidents:
             stages = " → ".join(inc.get("kill_chain_stages") or [])
             out.append(
                 f"- **{inc.get('id')} — {inc.get('title')}** (`{inc.get('severity')}`, {inc.get('risk_score')}/100): "
                 f"{inc.get('summary', '')}" + (f" Kill chain: *{stages}*." if stages else "")
+            )
+        if len(incidents) > len(shown_incidents):
+            out.append(
+                f"- *Showing top {len(shown_incidents)} of {len(incidents)} correlated incidents — see Appendix below for all {len(threats)} findings.*"
             )
         out.append("")
 
@@ -250,6 +266,18 @@ def build_deterministic_report(
         out.append(f"- **ML Behavioral Layer**: `IsolationForest` flagged **{ml_count}** IP profile(s) for review (severity capped by actual failure volume).")
 
     out.extend(["", "## Recommended Actions", ""])
+    # Prioritize concrete immediate block list naming top/ongoing IPs first
+    priority_ips = []
+    for ip in facts["active_ips"] + facts["all_failed_ips"]:
+        if ip not in priority_ips and facts["failed_counts"][ip] >= 5:
+            priority_ips.append(ip)
+    if priority_ips:
+        block_list = ", ".join(
+            f"`{ip}` ({facts['failed_counts'][ip]} fails{' — ongoing' if ip in facts['active_ips'] else ''})"
+            for ip in priority_ips[:5]
+        )
+        out.append(f"- **Block Immediately:** Add firewall/fail2ban blocks starting with {block_list}.")
+
     added_recs = set()
     for mid, _, _ in techniques:
         rec = MITRE_REMEDIATIONS.get(mid)
