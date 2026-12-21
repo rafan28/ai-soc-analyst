@@ -6,6 +6,14 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.correlation.correlator import correlate_incidents
+from backend.db.database import (
+    delete_analysis_run,
+    get_analysis_run,
+    init_db,
+    list_analysis_runs,
+    save_analysis_run,
+    update_analysis_triage,
+)
 from backend.detectors.bruteforce_detector import detect_bruteforce
 from backend.detectors.cron_persistence_detector import detect_cron_persistence
 from backend.detectors.impossible_travel_detector import detect_impossible_travel
@@ -17,7 +25,14 @@ from backend.detectors.web_exploit_detector import detect_web_exploit
 from backend.llm.investigator import investigate_incident
 from backend.mitre.mitre_mapper import map_mitre
 from backend.ml.anomaly_detector import detect_anomalies_ml
-from backend.models import AnalysisSummary, AnalyzeResponse, SampleLogInfo
+from backend.models import (
+    AnalysisSummary,
+    AnalyzeResponse,
+    HistoryRecordDetail,
+    HistoryRecordSummary,
+    SampleLogInfo,
+    UpdateTriageRequest,
+)
 from backend.parsers.linux_auth_parser import parse_linux_auth_lines
 from backend.rag.retriever import retrieve_playbooks
 from backend.scoring.severity_scorer import score_severity
@@ -56,7 +71,8 @@ DETECTORS = (
     detect_web_exploit,
 )
 
-app = FastAPI(title="AI SOC Analyst Engine", version="2.0.0")
+app = FastAPI(title="AI SOC Analyst Engine", version="2.1.0")
+init_db()
 
 app.add_middleware(
     CORSMiddleware,
@@ -132,7 +148,7 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
         rag_sources=rag_sources,
     )
 
-    return AnalyzeResponse(
+    response = AnalyzeResponse(
         success=True,
         filename=filename,
         summary=summary,
@@ -144,23 +160,55 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
         report_source=report_source,
         ai_warning=ai_warning,
     )
+    response.run_id = save_analysis_run(response.model_dump())
+    return response
 
 
 @app.get("/")
 def home():
-    return {"message": "AI SOC Analyst API Running", "version": "2.0.0"}
+    return {"message": "AI SOC Analyst API Running", "version": "2.1.0"}
 
 
 @app.get("/health")
 def health():
     return {
         "status": "healthy",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "llm_provider": os.getenv("LLM_PROVIDER", "ollama"),
         "detectors": len(DETECTORS),
         "ml_enabled": True,
         "rag_enabled": True,
+        "history_enabled": True,
     }
+
+
+@app.get("/history", response_model=List[HistoryRecordSummary])
+def get_history(limit: int = 50):
+    return list_analysis_runs(limit=limit)
+
+
+@app.get("/history/{run_id}", response_model=HistoryRecordDetail)
+def get_history_item(run_id: str):
+    record = get_analysis_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Analysis run '{run_id}' not found.")
+    return record
+
+
+@app.patch("/history/{run_id}", response_model=HistoryRecordDetail)
+def update_history_item(run_id: str, body: UpdateTriageRequest):
+    updated = update_analysis_triage(run_id, status=body.status, notes=body.notes)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Analysis run '{run_id}' not found.")
+    return updated
+
+
+@app.delete("/history/{run_id}")
+def delete_history_item(run_id: str):
+    deleted = delete_analysis_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Analysis run '{run_id}' not found.")
+    return {"deleted": True, "id": run_id}
 
 
 @app.get("/samples", response_model=List[SampleLogInfo])

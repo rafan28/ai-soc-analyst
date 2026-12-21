@@ -2,6 +2,7 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 SeverityLevel = Literal["Critical", "High", "Medium", "Low"]
+TriageStatus = Literal["open", "investigating", "resolved", "false_positive"]
 
 
 class ParsedEvent(BaseModel):
@@ -88,6 +89,7 @@ class AnalysisSummary(BaseModel):
 
 class AnalyzeResponse(BaseModel):
     success: bool = True
+    run_id: Optional[str] = None
     filename: str
     summary: AnalysisSummary
     threats: List[ThreatFinding]
@@ -97,6 +99,28 @@ class AnalyzeResponse(BaseModel):
     ai_report: str
     report_source: Literal["ollama", "gemini", "deterministic_fallback"] = "deterministic_fallback"
     ai_warning: Optional[str] = None
+
+
+class HistoryRecordSummary(BaseModel):
+    id: str
+    filename: str
+    created_at: str
+    status: TriageStatus = "open"
+    notes: str = ""
+    total_threats: int = 0
+    ml_anomalies_count: int = 0
+    incidents_count: int = 0
+    max_risk_score: int = 0
+    report_source: str = "deterministic_fallback"
+
+
+class HistoryRecordDetail(HistoryRecordSummary):
+    payload: AnalyzeResponse
+
+
+class UpdateTriageRequest(BaseModel):
+    status: Optional[TriageStatus] = None
+    notes: Optional[str] = Field(default=None, max_length=2000)
 
 
 class SampleLogInfo(BaseModel):
