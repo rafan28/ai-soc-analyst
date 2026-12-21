@@ -26,7 +26,7 @@ jobs:
       - name: Run pytest suite
         env:
           LLM_PROVIDER: none
-        run: pytest backend/tests -v
+        run: python -m pytest backend/tests -v
 
       - name: Run ML benchmark
         run: python -m backend.ml.evaluate
