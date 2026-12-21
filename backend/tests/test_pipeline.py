@@ -63,7 +63,8 @@ def test_attack_log_triggers_all_expected_threat_categories():
     assert "Persistence via Cron Job" in names
     assert "Log Clearing" in names
     assert "SSH Pre-Auth Probing" in names
-    assert "Impossible Travel" in names
+    # GeoIP is not configured in attack.log, so Impossible Travel must NOT fire blindly on raw IPs
+    assert "Impossible Travel" not in names
 
     # Every threat must have risk score, severity, and MITRE mapping
     for threat in threats:

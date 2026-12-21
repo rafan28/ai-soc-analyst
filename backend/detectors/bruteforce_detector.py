@@ -1,18 +1,21 @@
 from collections import Counter, defaultdict
 from typing import List
 
+from backend.detectors.admin_baseline import identify_admin_ips
+
 
 def detect_bruteforce(events: List[dict], threshold: int = 3) -> List[dict]:
     """
     Detect SSH brute force / password guessing / password spraying and flag
-    post-brute-force successful logins. Records first_seen and last_seen timestamps.
+    post-brute-force successful logins. Excludes established public-key admin IPs.
     """
+    admin_ips = identify_admin_ips(events)
     failed_by_ip = defaultdict(list)
     success_by_ip = defaultdict(list)
 
     for event in events:
         ip = event.get("ip")
-        if not ip:
+        if not ip or ip in admin_ips:
             continue
         if event.get("event") == "failed_login":
             failed_by_ip[ip].append(event)
@@ -27,11 +30,12 @@ def detect_bruteforce(events: List[dict], threshold: int = 3) -> List[dict]:
             continue
 
         user_counts = Counter(e["user"] for e in failures if e.get("user"))
+        empty_count = sum(1 for e in failures if e.get("empty_username"))
         users = sorted(user_counts.keys())
         top_user, top_count = user_counts.most_common(1)[0] if user_counts else (None, 0)
         dominant_ratio = (top_count / count) if count > 0 else 0.0
 
-        # Distinguish Password Guessing (one dominant account) vs Password Spraying (spread out)
+        # Distinguish Password Guessing (one dominant account) vs Password Spraying vs Empty-Username probing
         if top_user and dominant_ratio >= 0.6:
             attack_label = "Password Guessing"
             threat_name = "Brute Force Attack"
@@ -42,10 +46,18 @@ def detect_bruteforce(events: List[dict], threshold: int = 3) -> List[dict]:
             threat_name = "Password Spraying"
             target_summary = f"targeting {len(users)} distinct accounts ({', '.join(users[:5])})"
             primary_user = None
+        elif empty_count == count and count > 0:
+            attack_label = "Brute Force Attack"
+            threat_name = "Brute Force Attack"
+            target_summary = f"{count}/{count} with empty username"
+            primary_user = None
         else:
             attack_label = "Brute Force Attack"
             threat_name = "Brute Force Attack"
-            target_summary = f"targeting {', '.join(users) if users else 'unknown users'}"
+            if users and empty_count:
+                target_summary = f"targeting {', '.join(users[:4])} + {empty_count} empty-username attempt(s)"
+            else:
+                target_summary = f"targeting {', '.join(users) if users else 'unknown users'}"
             primary_user = users[0] if len(users) == 1 else None
 
         timestamps = [e.get("timestamp") for e in failures if e.get("timestamp") and e.get("timestamp") != "Unknown"]

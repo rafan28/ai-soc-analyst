@@ -31,13 +31,13 @@ EMBEDDED_ISO_YEAR_RE = re.compile(r"\b(?P<year>19\d{2}|20\d{2})-\d{2}-\d{2}[T\s]
 # Matches IPv4 or IPv6 addresses
 IP_PATTERN = r"(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{3,})"
 
-# OpenSSH / SSH auth patterns (allow leading/repeated spaces in usernames)
+# OpenSSH / SSH auth patterns (allow leading/repeated spaces and empty invalid-user names)
 FAILED_PASSWORD_RE = re.compile(
-    rf"Failed password for\s+(?P<invalid>invalid user\s+)?(?P<user>.+?)\s+from\s+(?P<ip>{IP_PATTERN})",
+    rf"Failed password for\s+(?:invalid user(?:\s+(?P<inv_user>.*?))?\s+from|(?P<user>.+?)\s+from)\s+(?P<ip>{IP_PATTERN})",
     re.IGNORECASE,
 )
 INVALID_USER_RE = re.compile(
-    rf"Invalid user\s+(?P<user>.+?)\s+from\s+(?P<ip>{IP_PATTERN})(?:\s+port\s+\d+)?",
+    rf"Invalid user(?:\s+(?P<user>.*?))?\s+from\s+(?P<ip>{IP_PATTERN})(?:\s+port\s+\d+)?",
     re.IGNORECASE,
 )
 ACCEPTED_LOGIN_RE = re.compile(
@@ -97,6 +97,9 @@ SU_EVENT_RE = re.compile(
 )
 CRON_USER_RE = re.compile(r"^\((?P<user>[\w.-]+)\)\s+(?:CMD|BEGIN EDIT|REPLACE|END EDIT)", re.IGNORECASE)
 DISCONNECT_RE = re.compile(rf"Received disconnect from (?P<ip>{IP_PATTERN})", re.IGNORECASE)
+USERADD_NEW_USER_RE = re.compile(r"new user:\s*name=(?P<user>[\w.-]+)", re.IGNORECASE)
+CHPASSWD_MISSING_USER_RE = re.compile(r'user\s+"(?P<user>[^"]+)"\s+does not exist', re.IGNORECASE)
+CHPASSWD_CHANGED_RE = re.compile(r"password changed for\s+(?P<user>[\w.-]+)", re.IGNORECASE)
 
 
 def is_ip_address(value: Optional[str]) -> bool:
@@ -172,52 +175,58 @@ def parse_timestamp_to_dt(timestamp: str) -> Optional[datetime]:
         return None
 
 
-def _classify_message(service: str, msg: str) -> Tuple[str, Optional[str], Optional[str]]:
-    """Extract (event_type, user, ip_or_rhost) from a syslog message body."""
+def _classify_message_detailed(service: str, msg: str) -> Tuple[str, Optional[str], Optional[str], dict]:
+    """Extract (event_type, user, ip_or_rhost, metadata) from a syslog message body."""
     svc = service.lower()
     msg_lower = msg.lower()
 
     # 1. OpenSSH explicit auth lines
     m = FAILED_PASSWORD_RE.search(msg)
     if m:
-        return "failed_login", m.group("user").strip(), m.group("ip")
+        raw_user = m.group("inv_user") if m.group("inv_user") is not None else m.group("user")
+        clean_user = (raw_user or "").strip()
+        extra = {"empty_username": True} if not clean_user else {}
+        return "failed_login", (clean_user or None), m.group("ip"), extra
 
     m = ACCEPTED_LOGIN_RE.search(msg)
     if m:
-        return "successful_login", m.group("user").strip(), m.group("ip")
+        method = (m.group("method") or "").strip().lower()
+        return "successful_login", m.group("user").strip(), m.group("ip"), {"auth_method": method}
 
     m = INVALID_USER_RE.search(msg)
     if m:
-        return "invalid_user", m.group("user").strip(), m.group("ip")
+        clean_user = (m.group("user") or "").strip()
+        extra = {"empty_username": True} if not clean_user else {}
+        return "invalid_user", (clean_user or None), m.group("ip"), extra
 
     m = PREAUTH_CLOSE_RE.search(msg)
     if m:
-        return "preauth_disconnect", None, m.group("ip")
+        return "preauth_disconnect", None, m.group("ip"), {}
 
     # 2. Console root login ("ROOT LOGIN ON tty2")
     m = CONSOLE_LOGIN_RE.search(msg)
     if m:
-        return "console_login", "root", None
+        return "console_login", "root", None, {}
 
     # 3. Kerberos (klogind)
     if "klogind" in svc:
         m = KLOGIND_FAIL_RE.search(msg)
         if m:
-            return "kerberos_auth_failure", None, m.group("src").strip()
+            return "kerberos_auth_failure", None, m.group("src").strip(), {}
         if "kerberos authentication failed" in msg_lower:
-            return "kerberos_event", None, None
+            return "kerberos_event", None, None, {}
 
     # 4. FTP (wu-ftpd / vsftpd / proftpd)
     if "ftp" in svc:
         m = VSFTPD_FAIL_RE.search(msg)
         if m:
-            return "ftp_auth_failure", None, m.group("ip")
+            return "ftp_auth_failure", None, m.group("ip"), {}
         m = VSFTPD_OK_RE.search(msg)
         if m:
-            return "successful_login", m.group("user").strip(), m.group("ip")
+            return "successful_login", m.group("user").strip(), m.group("ip"), {"auth_method": "password"}
         m = FTPD_CONN_RE.search(msg)
         if m:
-            return "ftp_connection", None, m.group("src").strip()
+            return "ftp_connection", None, m.group("src").strip(), {}
 
     # 5. PAM SSH auth failures & sessions (RHEL/CentOS/Fedora/Debian)
     if "sshd" in svc:
@@ -225,64 +234,87 @@ def _classify_message(service: str, msg: str) -> Tuple[str, Optional[str], Optio
         if m:
             rhost = m.group("rhost").strip()
             user = m.group("user").strip() if m.group("user") else None
-            return "pam_auth_failure", user, rhost
+            return "pam_auth_failure", user, rhost, {}
         m = PAM_SESSION_OPEN_RE.search(msg)
         if m:
-            return "pam_session_opened", m.group("user").strip(), None
+            return "pam_session_opened", m.group("user").strip(), None, {}
         m = PAM_SESSION_CLOSE_RE.search(msg)
         if m:
-            return "pam_session_closed", m.group("user").strip(), None
+            return "pam_session_closed", m.group("user").strip(), None, {}
 
     m = DISCONNECT_RE.search(msg)
     if m:
-        return "disconnect", None, m.group("ip")
+        return "disconnect", None, m.group("ip"), {}
 
-    # 6. sudo / su
+    # 6. Local account management (useradd, chpasswd)
+    if "useradd" in svc:
+        m = USERADD_NEW_USER_RE.search(msg)
+        if m:
+            return "account_created", m.group("user").strip(), None, {}
+        return "account_mgmt", None, None, {}
+
+    if "chpasswd" in svc or "pam_unix(chpasswd" in msg_lower:
+        m = CHPASSWD_MISSING_USER_RE.search(msg)
+        if m:
+            return "account_mgmt_error", m.group("user").strip(), None, {}
+        m = CHPASSWD_CHANGED_RE.search(msg)
+        if m:
+            return "password_changed", m.group("user").strip(), None, {}
+        return "account_mgmt", None, None, {}
+
+    # 7. sudo / su
     if "sudo" in svc or msg_lower.startswith("sudo"):
         m = SUDO_USER_RE.search(msg)
         user = (m.group("direct_actor") or m.group("actor") or m.group("pam_user")) if m else None
         if "authentication failure" in msg_lower or "incorrect password" in msg_lower or "not in the sudoers" in msg_lower:
-            return "sudo_failure", user, None
+            return "sudo_failure", user, None, {}
         if "COMMAND=" in msg:
-            return "sudo_command", user, None
-        return "sudo_event", user, None
+            cmd = msg.split("COMMAND=", 1)[1].strip()
+            return "sudo_command", user, None, {"command": cmd}
+        return "sudo_event", user, None, {}
 
     if svc.startswith("su") or "pam_unix(su:" in msg_lower:
         m = PAM_SESSION_OPEN_RE.search(msg)
         if m:
-            return "su_session_opened", m.group("user").strip(), None
+            return "su_session_opened", m.group("user").strip(), None, {}
         m = PAM_SESSION_CLOSE_RE.search(msg)
         if m:
-            return "su_session_closed", m.group("user").strip(), None
+            return "su_session_closed", m.group("user").strip(), None, {}
         m = SU_EVENT_RE.search(msg)
         user = None
         if m:
             user = m.group("actor") or m.group("logname") or m.group("target") or m.group("su_target")
         if "authentication failure" in msg_lower:
-            return "su_failure", user, None
+            return "su_failure", user, None, {}
         if "successful su" in msg_lower:
-            return "su_success", user, None
-        return "su_event", user, None
+            return "su_success", user, None, {}
+        return "su_event", user, None, {}
 
-    # 7. Cron
+    # 8. Cron
     if "crontab" in svc:
         m = CRON_USER_RE.search(msg)
-        return "crontab_event", (m.group("user") if m else None), None
+        return "crontab_event", (m.group("user") if m else None), None, {}
 
     if svc == "cron":
         m = CRON_USER_RE.search(msg)
         if "CMD (" in msg:
-            return "cron_command", (m.group("user") if m else None), None
-        return "cron_event", (m.group("user") if m else None), None
+            return "cron_command", (m.group("user") if m else None), None, {}
+        return "cron_event", (m.group("user") if m else None), None, {}
 
-    # 8. Operational / system events
+    # 9. Operational / system events
     if "syslogd" in svc and "restart" in msg_lower:
-        return "service_restart", None, None
+        return "service_restart", None, None, {}
 
     if svc == "kernel" and ("linux version" in msg_lower or "klogd" in msg_lower):
-        return "kernel_boot", None, None
+        return "kernel_boot", None, None, {}
 
-    return "syslog", None, None
+    return "syslog", None, None, {}
+
+
+def _classify_message(service: str, msg: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """Extract (event_type, user, ip_or_rhost) from a syslog message body."""
+    etype, user, src, _ = _classify_message_detailed(service, msg)
+    return etype, user, src
 
 
 def parse_linux_auth_lines(lines: Iterable[str], default_year: Optional[int] = None) -> List[dict]:
@@ -331,7 +363,11 @@ def parse_linux_auth_lines(lines: Iterable[str], default_year: Optional[int] = N
         if repeat_match:
             repeat_count = min(max(int(repeat_match.group("count")), 1), 10_000)
             inner_msg = repeat_match.group("inner")
-            event_type, user, src = _classify_message(service, inner_msg)
+            event_type, user, src, extra = _classify_message_detailed(service, inner_msg)
+            if event_type == "successful_login" and pid:
+                accepted_pids.add((host, str(pid)))
+            elif event_type == "failed_login" and pid:
+                failed_pw_pids.add((host, str(pid)))
             for _ in range(repeat_count):
                 events.append({
                     "timestamp": timestamp,
@@ -347,10 +383,11 @@ def parse_linux_auth_lines(lines: Iterable[str], default_year: Optional[int] = N
                     "source_is_ip": is_ip_address(src) if src else None,
                     "message": inner_msg,
                     "raw_line": line,
+                    **extra,
                 })
             continue
 
-        event_type, user, src = _classify_message(service, message)
+        event_type, user, src, extra = _classify_message_detailed(service, message)
 
         if event_type == "successful_login" and pid:
             accepted_pids.add((host, str(pid)))
@@ -373,6 +410,7 @@ def parse_linux_auth_lines(lines: Iterable[str], default_year: Optional[int] = N
             "source_is_ip": is_ip_address(src) if src else None,
             "message": message,
             "raw_line": line,
+            **extra,
         })
 
     # Post-pass: promote standalone PAM events (RHEL/CentOS logs lacking OpenSSH lines)

@@ -49,7 +49,7 @@ MITRE_MAPPING = {
     "Impossible Travel": {
         "id": "T1078",
         "name": "Valid Accounts",
-        "tactic": "Defense Evasion / Initial Access",
+        "tactic": "Initial Access",
     },
     "Privilege Escalation": {
         "id": "T1548.003",

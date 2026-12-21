@@ -80,10 +80,15 @@ DETECTORS = (
 app = FastAPI(title="AI SOC Analyst Engine", version="2.1.0")
 init_db()
 
+CORS_ORIGIN_REGEX = os.getenv(
+    "CORS_ORIGIN_REGEX",
+    r"^https?://(localhost|127\.0\.0\.1|169\.254\.\d+\.\d+)(:\d+)?$",
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1|169\.254\.\d+\.\d+)(:\d+)?$",
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials="*" not in ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
@@ -144,7 +149,7 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
     threats = map_mitre(threats)
     timeline = generate_timeline(events)
     incidents = correlate_incidents(threats)
-    campaigns = build_campaigns(threats)
+    campaigns = build_campaigns(threats, events=events)
     summary = _build_summary(len(lines), events, threats, incidents)
 
     # 4. RAG playbook retrieval & investigation report generation

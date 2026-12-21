@@ -1,10 +1,12 @@
 import asyncio
 import os
+import re
 from collections import Counter
 from typing import List, Optional, Tuple
 
 import httpx
 
+from backend.detectors.admin_baseline import analyze_admin_baseline
 from backend.llm.prompts import INVESTIGATION_PROMPT
 from backend.parsers.linux_auth_parser import is_ip_address, parse_timestamp_to_dt
 
@@ -27,7 +29,8 @@ MITRE_REMEDIATIONS = {
 def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
     """
     Deterministically extract time window, year source, target hosts, ALL successful logins
-    (OpenSSH Accepted + PAM session opened + console logins), Kerberos/FTP/SSH IOCs,
+    (OpenSSH Accepted + PAM session opened + console logins), admin baseline IPs,
+    account creation / host script context, empty-username probes, Kerberos/FTP/SSH IOCs,
     separated numeric IPs vs hostnames, active attackers, and operational notes.
     """
     facts = {
@@ -42,6 +45,7 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
         "console_logins": [],
         "all_failed_sources": [],
         "failed_counts": Counter(),
+        "empty_username_counts": Counter(),
         "krb_failed_sources": set(),
         "ftp_sources": set(),
         "all_failed_users": [],
@@ -51,9 +55,18 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
         "syslog_restarts": 0,
         "kernel_boots": 0,
         "last_kernel_boot": None,
+        "admin_baseline": {},
+        "accounts_created": [],
+        "chpasswd_errors": Counter(),
+        "sudo_scripts": Counter(),
+        "host_agents": set(),
     }
     if not events:
         return facts
+
+    admin_baseline = analyze_admin_baseline(events)
+    admin_ips = set(admin_baseline.keys())
+    facts["admin_baseline"] = admin_baseline
 
     hosts = set()
     parsed_dts = []
@@ -84,14 +97,17 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
         user = ev.get("user")
 
         if etype in ("failed_login", "invalid_user", "ftp_auth_failure"):
-            if src:
+            is_admin = bool(src and src in admin_ips)
+            if src and not is_admin:
                 failed_sources.add(src)
                 if etype in ("failed_login", "ftp_auth_failure"):
                     facts["failed_counts"][src] += 1
-            if user:
+                    if ev.get("empty_username"):
+                        facts["empty_username_counts"][src] += 1
+            if user and not is_admin:
                 failed_users.add(user)
         elif etype == "kerberos_auth_failure":
-            if src:
+            if src and src not in admin_ips:
                 failed_sources.add(src)
                 facts["krb_failed_sources"].add(src)
                 facts["failed_counts"][src] += 1
@@ -100,11 +116,13 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
                 facts["ftp_sources"].add(src)
         elif etype == "successful_login":
             if src:
-                facts["accepted_with_ip"].append({
-                    "timestamp": ts,
-                    "user": user or "unknown",
-                    "ip": src,
-                })
+                if src not in admin_ips:
+                    facts["accepted_with_ip"].append({
+                        "timestamp": ts,
+                        "user": user or "unknown",
+                        "ip": src,
+                        "auth_method": ev.get("auth_method"),
+                    })
             elif ev.get("auth_source") == "pam_session":
                 facts["pam_sessions_no_ip"].append({
                     "timestamp": ts,
@@ -116,6 +134,21 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
                 "user": user or "root",
                 "message": ev.get("message", ""),
             })
+        elif etype == "account_created":
+            if user:
+                facts["accounts_created"].append({"user": user, "timestamp": ts})
+        elif etype == "account_mgmt_error":
+            if user:
+                facts["chpasswd_errors"][user] += 1
+        elif etype == "sudo_command":
+            cmd = (ev.get("command") or ev.get("message") or "").strip()
+            cmd_lower = cmd.lower()
+            for agent_name in ("filebeat", "packetbeat", "metricbeat", "auditbeat", "auditd", "splunk", "wazuh", "osquery"):
+                if agent_name in cmd_lower:
+                    facts["host_agents"].add(agent_name)
+            script_match = re.search(r"(?:^|\s)((?:\./\S+|/(?:home|root|tmp|opt|usr/local)/\S+|[\w.-]+\.(?:sh|py)))", cmd)
+            if script_match:
+                facts["sudo_scripts"][script_match.group(1)] += 1
         elif etype == "su_session_opened":
             if user:
                 facts["su_cron_users"][user] += 1
@@ -135,6 +168,7 @@ def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
             for dt, _, ev in parsed_dts
             if ev.get("event") in ("failed_login", "kerberos_auth_failure", "ftp_auth_failure")
             and ev.get("ip")
+            and ev.get("ip") not in admin_ips
             and (end_dt - dt).total_seconds() <= 300
         }
         facts["active_ips"] = sorted(recent_sources, key=lambda ip: facts["failed_counts"][ip], reverse=True)
@@ -152,11 +186,39 @@ def _build_verdict(threats: List[dict], facts: dict) -> str:
     console = facts["console_logins"]
     failed_set = set(facts["all_failed_sources"])
     failed_user_set = {u.lower() for u in facts["all_failed_users"]}
+    created_users_lower = {a["user"].lower() for a in facts["accounts_created"]}
 
     if compromise_threats:
         c = compromise_threats[0]
+        compromised_accounts = sorted(
+            {
+                u
+                for ct in compromise_threats
+                for u in ([ct.get("user")] if ct.get("user") else []) + (ct.get("users") or [])
+                if u
+            }
+        )
+        matched_created = [u for u in compromised_accounts if u.lower() in created_users_lower]
+        if matched_created:
+            sample_accts = ", ".join(f"`{u}`" for u in compromised_accounts[:5])
+            if len(compromised_accounts) > 5:
+                sample_accts += f" *(+{len(compromised_accounts) - 5} more)*"
+            context_notes = [f"{len(facts['accounts_created'])} account(s) created on-host via `useradd`"]
+            if facts["sudo_scripts"]:
+                scripts = ", ".join(f"`{s}`" for s in list(facts["sudo_scripts"].keys())[:3])
+                context_notes.append(f"admin scripts run via `sudo` ({scripts})")
+            if facts["host_agents"]:
+                agents = ", ".join(f"`{a}`" for a in sorted(facts["host_agents"]))
+                context_notes.append(f"telemetry setup ({agents})")
+            return (
+                f"**POSSIBLE COMPROMISE (Needs Verification — likely lab/scripted test activity):** "
+                f"Account(s) {sample_accts} logged in from `{c.get('ip') or 'unknown'}` after "
+                f"{c.get('failed_attempts') or 0} failed attempts. **However**, host logs show "
+                f"{'; '.join(context_notes)}, indicating these logins may be intentional test/lab traffic "
+                f"rather than an external breach — verify with the host owner."
+            )
         return (
-            f"**LIKELY COMPROMISE:** Account `{c.get('user') or 'unknown'}` logged in from attacking source "
+            f"**LIKELY COMPROMISE (High Confidence):** Account `{c.get('user') or 'unknown'}` logged in from attacking source "
             f"`{c.get('ip') or 'unknown'}` after {c.get('failed_attempts') or 0} failed attempts."
         )
 
@@ -189,6 +251,13 @@ def _build_verdict(threats: List[dict], facts: dict) -> str:
         c_desc = ", ".join(f"`{c['user']}` at `{c['timestamp']}`" for c in console[:3])
         parts.append(f"{len(console)} local console login(s) observed ({c_desc}).")
 
+    if facts["admin_baseline"]:
+        admin_desc = ", ".join(
+            f"`{ip}` (`{'/'.join(info['users']) or 'admin'}` via publickey, {info['publickey_logins']} logins)"
+            for ip, info in list(facts["admin_baseline"].items())[:3]
+        )
+        parts.append(f"Public-key administrator activity observed from {admin_desc}.")
+
     if parts:
         return " ".join(parts)
 
@@ -210,6 +279,28 @@ def _build_incident_context(
     ]
     if facts["active_ips"]:
         lines.append(f"ONGOING ACTIVITY AT LOG END (last 5 min): {', '.join(facts['active_ips'][:5])}")
+    if facts["admin_baseline"]:
+        admin_lines = [
+            f"{ip} (users={','.join(info['users'])}, publickey_logins={info['publickey_logins']}, failed={info['failed_logins']}, sudo={info['has_sudo']})"
+            for ip, info in facts["admin_baseline"].items()
+        ]
+        lines.append(f"LIKELY ADMIN BASELINE (excluded from attacker lists): {'; '.join(admin_lines)}")
+    if facts["accounts_created"] or facts["sudo_scripts"] or facts["host_agents"] or facts["chpasswd_errors"]:
+        lines.append("\nHOST CONTEXT & ACCOUNT ACTIVITY")
+        if facts["accounts_created"]:
+            names = ", ".join(a["user"] for a in facts["accounts_created"][:12])
+            lines.append(f"- Accounts created via useradd ({len(facts['accounts_created'])}): {names}")
+        if facts["sudo_scripts"]:
+            scripts = ", ".join(f"{s} ({c}x)" for s, c in facts["sudo_scripts"].most_common(5))
+            lines.append(f"- Admin sudo script runs: {scripts}")
+        if facts["host_agents"]:
+            lines.append(f"- Telemetry/host agent tooling observed: {', '.join(sorted(facts['host_agents']))}")
+        if facts["chpasswd_errors"]:
+            errs = ", ".join(f"{u} ({c}x)" for u, c in facts["chpasswd_errors"].most_common(3))
+            lines.append(f"- chpasswd missing-user errors (benign script bug, NOT exploit): {errs}")
+    if facts["empty_username_counts"]:
+        empty_desc = ", ".join(f"{ip} ({cnt}x)" for ip, cnt in facts["empty_username_counts"].most_common(5))
+        lines.append(f"EMPTY USERNAME SSH PROBES: {empty_desc}")
     if campaigns:
         lines.append("\nCAMPAIGNS")
         for camp in campaigns:
@@ -287,6 +378,37 @@ def build_deterministic_report(
             + ", ".join(f"`{ip}` ({facts['failed_counts'][ip]} total failures)" for ip in facts["active_ips"][:5])
             + "."
         )
+    if facts["admin_baseline"]:
+        admin_parts = [
+            f"`{ip}` (`{'/'.join(info['users']) or 'admin'}` — {info['publickey_logins']} public-key login(s)"
+            + (", `sudo` activity" if info["has_sudo"] else "")
+            + (f", {info['failed_logins']} minor failure(s)" if info["failed_logins"] else "")
+            + ")"
+            for ip, info in facts["admin_baseline"].items()
+        ]
+        out.append(
+            "- **Likely Administrator Baseline (Excluded From Attackers):** " + ", ".join(admin_parts) + "."
+        )
+
+    # Host context: account creation, admin scripts, agent setup
+    if facts["accounts_created"] or facts["sudo_scripts"] or facts["host_agents"]:
+        out.extend(["", "## Host Context & Account Activity", ""])
+        if facts["accounts_created"]:
+            created_names = [a["user"] for a in facts["accounts_created"]]
+            first_c = facts["accounts_created"][0]["timestamp"]
+            last_c = facts["accounts_created"][-1]["timestamp"]
+            preview = ", ".join(f"`{u}`" for u in created_names[:10])
+            more = f" *(+{len(created_names) - 10} more)*" if len(created_names) > 10 else ""
+            out.append(
+                f"- **On-Host Account Creation (`useradd`):** **{len(created_names)}** account(s) created "
+                f"(`{first_c}` → `{last_c}`): {preview}{more}."
+            )
+        if facts["sudo_scripts"]:
+            scripts = ", ".join(f"`{s}` ({cnt}x)" for s, cnt in facts["sudo_scripts"].most_common(5))
+            out.append(f"- **Administrator Scripts (`sudo`):** Executed {scripts}.")
+        if facts["host_agents"]:
+            agents = ", ".join(f"`{a}`" for a in sorted(facts["host_agents"]))
+            out.append(f"- **Host Role / Agent Tooling:** Observed `sudo` installation/configuration for {agents}.")
 
     # Campaign-level view
     if campaigns:
@@ -376,14 +498,19 @@ def build_deterministic_report(
     elif facts["accepted_with_ip"]:
         for a in facts["accepted_with_ip"][:3]:
             out.append(f"- **Verify Login**: Confirm with `{a['user']}` whether the login from `{a['ip']}` at `{a['timestamp']}` was authorized.")
+    if facts["accounts_created"] and any(t.get("threat") == "Brute Force Compromise" for t in threats):
+        out.append(
+            "- **Audit Newly Created Accounts:** Verify whether `useradd` accounts created during this window were intentional lab/test accounts, and lock/remove any unused accounts."
+        )
 
     if rag_sources:
         out.append("")
         out.append("**Referenced Playbooks (RAG):** " + ", ".join(f"`{s['source_file']}`" for s in rag_sources))
 
     # Complete IOCs — cleanly separated Numeric IPs vs Reverse-DNS Hostnames across ALL protocols
-    threat_sources = {t["ip"] for t in threats if t.get("ip")}
-    all_sources = threat_sources | set(facts["all_failed_sources"]) | facts["krb_failed_sources"]
+    admin_ips = set(facts["admin_baseline"].keys())
+    threat_sources = {t["ip"] for t in threats if t.get("ip") and t["ip"] not in admin_ips}
+    all_sources = (threat_sources | set(facts["all_failed_sources"]) | facts["krb_failed_sources"]) - admin_ips
     numeric_ips = sorted(
         (s for s in all_sources if is_ip_address(s)),
         key=lambda s: facts["failed_counts"][s],
@@ -424,6 +551,12 @@ def build_deterministic_report(
     if facts["su_cron_users"]:
         su_desc = ", ".join(f"`{u}` ({cnt} sessions)" for u, cnt in facts["su_cron_users"].most_common(5))
         out.append(f"- **Routine Local `su` Sessions Excluded From Threat Verdict:** {su_desc} (consistent with scheduled cron jobs).")
+    if facts["empty_username_counts"]:
+        empty_desc = ", ".join(f"`{ip}` ({cnt} attempts)" for ip, cnt in facts["empty_username_counts"].most_common(5))
+        out.append(f"- **Empty-Username SSH Attempts (Tracked Separately):** {empty_desc} sent SSH `Invalid user` / failed password attempts with a blank username.")
+    if facts["chpasswd_errors"]:
+        err_desc = ", ".join(f"`{u}` ({cnt}x)" for u, cnt in facts["chpasswd_errors"].most_common(3))
+        out.append(f"- **Benign `chpasswd` Script Errors Excluded From Web Exploits:** Missing-user references to `/etc/passwd` ({err_desc}) reflect local script/variable failures rather than web path traversal.")
     if facts["syslog_restarts"]:
         out.append(f"- **`syslogd` Restarts:** {facts['syslog_restarts']} restart event(s) observed (typically routine log rotation unless unexpected).")
     if facts["kernel_boots"]:

@@ -6,6 +6,7 @@ import numpy as np
 from sklearn.ensemble import IsolationForest
 from sklearn.preprocessing import StandardScaler
 
+from backend.detectors.admin_baseline import identify_admin_ips
 from backend.ml.features import FEATURE_NAMES, extract_ip_features
 
 ARTIFACT_PATH = Path(__file__).resolve().parent / "artifacts" / "isolation_forest.joblib"
@@ -147,11 +148,14 @@ def detect_anomalies_ml(events: List[dict]) -> List[dict]:
     if len(ips) == 0:
         return []
 
+    admin_ips = identify_admin_ips(events)
     bundle = load_model()
     is_anomaly, scores = score_feature_matrix(X)
     threats: List[dict] = []
 
     for idx, ip in enumerate(ips):
+        if ip in admin_ips:
+            continue
         score = float(scores[idx])
         if not bool(is_anomaly[idx]):
             continue

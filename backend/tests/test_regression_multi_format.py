@@ -118,3 +118,103 @@ def test_openssh_accepted_does_not_double_count_pam_session():
     assert successes[0]["ip"] == "119.137.62.142"
     assert len(failures) == 1
     assert failures[0]["ip"] == "173.234.31.186"
+
+
+def test_host_context_admin_baseline_chpasswd_empty_user_and_campaigns(monkeypatch):
+    """
+    Regression test covering context-awareness and false-positive elimination:
+      - chpasswd '/etc/passwd' missing-user script bug does NOT trigger Web Application Exploit
+      - Empty username in 'Invalid user  from ...' / 'Failed password for invalid user  from ...'
+        never creates a fake user named 'invalid user'
+      - Public-key admin IP (+ minor typos + sudo) is excluded from attacker IOCs / compromise
+      - On-host useradd + sudo script correlates with logins on newly created accounts to produce
+        a calibrated 'POSSIBLE COMPROMISE (Needs Verification)' verdict instead of overconfident compromise
+      - Campaign totals count all raw failed attempts including <3 sources & spray sources
+      - Temporal correlation does not link pre-compromise sudo to a later attacker IP
+    """
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+
+    lines = [
+        # Pre-compromise admin setup + publickey logins + sudo (Mar 27)
+        *[
+            f"Mar 27 13:0{i}:10 test-host sshd[{100 + i}]: Accepted publickey for ubuntu from 85.245.107.41 port {40000 + i} ssh2"
+            for i in range(6)
+        ],
+        "Mar 27 13:10:00 test-host sudo:   ubuntu : TTY=pts/0 ; PWD=/home/ubuntu ; USER=root ; COMMAND=/usr/bin/apt-get install filebeat",
+        "Mar 27 16:16:42 test-host sudo:   ubuntu : TTY=pts/0 ; PWD=/etc/filebeat ; USER=root ; COMMAND=/bin/su",
+        # Admin minor failure on test account (must remain excluded due to 6 publickey logins vs 3 failures)
+        *[
+            f"Mar 29 10:30:0{i} test-host sshd[{150 + i}]: Failed password for elastic_user_0 from 85.245.107.41 port {41000 + i} ssh2"
+            for i in range(3)
+        ],
+        # Benign chpasswd script bug referencing /etc/passwd (must NOT become T1190 Web Application Exploit)
+        *[
+            f'Mar 29 10:32:5{i} test-host chpasswd[{200 + i}]: pam_unix(chpasswd:chauthtok): user "elastic_user_$login_count" does not exist in /etc/passwd'
+            for i in range(5)
+        ],
+        # Admin runs user creation script -> useradd creates elastic_user_0
+        "Mar 29 10:36:43 test-host sudo:   ubuntu : TTY=pts/0 ; PWD=/home/ubuntu/misc_scripts ; USER=root ; COMMAND=./create_n_users.sh",
+        "Mar 29 10:36:43 test-host useradd[750]: new user: name=elastic_user_0, UID=1001, GID=1001, home=/home/elastic_user_0, shell=/bin/bash",
+        # External IP brute forces elastic_user_0 then logs in with password
+        *[
+            f"Mar 29 14:15:0{i} test-host sshd[{300 + i}]: Failed password for elastic_user_0 from 24.151.103.17 port {50000 + i} ssh2"
+            for i in range(5)
+        ],
+        "Mar 29 14:16:10 test-host sshd[310]: Accepted password for elastic_user_0 from 24.151.103.17 port 50010 ssh2",
+        # Empty username attempts (must NOT create user "invalid user")
+        *[
+            line
+            for i in range(4)
+            for line in (
+                f"Apr  6 20:48:2{i} test-host sshd[{400 + i}]: Invalid user  from 34.204.227.175",
+                f"Apr  6 20:48:2{i} test-host sshd[{400 + i}]: Failed password for invalid user  from 34.204.227.175 port {19070 + i} ssh2",
+            )
+        ],
+        # Distributed 'root' campaign: two >=3 IPs + one <3-attempt IP = 3 sources, 9 total attempts
+        *[
+            f"Apr  6 21:00:0{i} test-host sshd[{500 + i}]: Failed password for root from 49.4.143.105 port {51000 + i} ssh2"
+            for i in range(4)
+        ],
+        *[
+            f"Apr  6 21:01:0{i} test-host sshd[{510 + i}]: Failed password for root from 201.178.81.113 port {52000 + i} ssh2"
+            for i in range(3)
+        ],
+        *[
+            f"Apr  6 21:02:0{i} test-host sshd[{520 + i}]: Failed password for root from 198.51.100.88 port {53000 + i} ssh2"
+            for i in range(2)
+        ],
+    ]
+
+    resp = client.post("/analyze", files={"file": ("elastic_reg.log", "\n".join(lines).encode("utf-8"), "text/plain")})
+    assert resp.status_code == 200
+    data = resp.json()
+    report = data["ai_report"]
+    threat_names = {t["threat"] for t in data["threats"]}
+
+    # Zero false-positive Web Exploit / Impossible Travel / Phantom Defense Evasion
+    assert "Web Application Exploit" not in threat_names
+    assert "Impossible Travel" not in threat_names
+    assert "Defense Evasion" not in report
+
+    # Empty username bug is gone from IOCs and threat user fields
+    ioc_section = report.split("## Indicators of Compromise")[1].split("##")[0].lower()
+    assert "`invalid user`" not in ioc_section
+    assert "Empty-Username SSH Attempts" in report
+
+    # Admin IP excluded from attacker threats and IOCs, surfaced in baseline
+    assert "85.245.107.41" not in data["summary"]["unique_source_ips"]
+    assert "Likely Administrator Baseline" in report
+    assert "85.245.107.41" in report
+
+    # Nuanced compromise verdict + host context
+    assert "POSSIBLE COMPROMISE (Needs Verification" in report
+    assert "./create_n_users.sh" in report
+    assert "filebeat" in report
+    assert "elastic_user_0" in report
+
+    # Exact event-level campaign aggregation (3 sources, 9 attempts on root)
+    assert "3 distinct source(s) independently targeted 'root' with 9 failed attempts" in report
+
+    # Pre-compromise Mar 27 ubuntu sudo is NOT falsely chained into Mar 29 24.151.103.17 INC-001
+    inc_24 = next(inc for inc in data["incidents"] if "24.151.103.17" in inc["source_ips"])
+    assert "Privilege Escalation" not in inc_24["kill_chain_stages"]
