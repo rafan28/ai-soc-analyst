@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: protecto-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: LLM_PROVIDER
+        value: none
+      - key: CORS_ORIGIN_REGEX
+        value: ^https://.*\.onrender\.com$
+      - key: SOC_DB_PATH
+        value: /app/data/soc_history.db
+      - key: MAX_UPLOAD_BYTES
+        value: "5242880"
+      # Optional: set GEMINI_API_KEY in the Render dashboard and change LLM_PROVIDER to "gemini"
+      # - key: GEMINI_API_KEY
+      #   sync: false
+
+  - type: web
+    name: protecto-frontend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./frontend/Dockerfile
+    dockerContext: ./frontend
+    envVars:
+      # After protecto-backend deploys, replace this with its exact https://...onrender.com URL
+      # in the Render dashboard and click "Manual Deploy -> Clear build cache & deploy".
+      - key: VITE_API_URL
+        value: https://protecto-backend.onrender.com
