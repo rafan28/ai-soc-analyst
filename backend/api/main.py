@@ -53,6 +53,8 @@ DEFAULT_ORIGINS = [
     "http://127.0.0.1:3000",
     "http://localhost:4173",
     "http://127.0.0.1:4173",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
 ]
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -77,8 +79,9 @@ init_db()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1|169\.254\.\d+\.\d+)(:\d+)?$",
     allow_credentials="*" not in ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -146,6 +149,7 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
         timeline,
         incidents=incidents,
         rag_sources=rag_sources,
+        events=events,
     )
 
     response = AnalyzeResponse(

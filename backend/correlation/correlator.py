@@ -1,5 +1,6 @@
 from typing import Dict, List, Set
 
+# Real MITRE ATT&CK kill-chain stages only (ML "Behavioral Anomaly" is a detection method, not a stage)
 KILL_CHAIN_ORDER = [
     "Reconnaissance",
     "Initial Access",
@@ -7,8 +8,14 @@ KILL_CHAIN_ORDER = [
     "Privilege Escalation",
     "Persistence",
     "Defense Evasion",
-    "Behavioral Anomaly",
 ]
+
+# Never merge two unrelated source IPs simply because both tried a common username
+GENERIC_USERNAMES = {
+    "root", "admin", "administrator", "guest", "test", "user", "user1",
+    "ubuntu", "debian", "centos", "oracle", "postgres", "mysql", "ftp",
+    "support", "backup", "pi", "www-data", "nobody",
+}
 
 SEVERITY_RANK = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1}
 
@@ -22,14 +29,14 @@ def _normalize_stages(tactic: str) -> List[str]:
 
 def correlate_incidents(threats: List[dict]) -> List[dict]:
     """
-    Correlate individual alerts into cohesive Incident attack chains.
-    Links alerts sharing source IPs, compromised users, or post-compromise root
-    host actions (privilege escalation, SSH key tampering, cron persistence, log clearing).
+    Correlate alerts into Incident groups ONLY when there is concrete shared evidence:
+      - Same source IP, OR
+      - Post-exploitation host activity (no IP) following a confirmed compromise.
+    Unrelated IPs are never merged just because both guessed common accounts like 'root'.
     """
     if not threats:
         return []
 
-    # Build connected components via union-find on shared IPs / users
     n = len(threats)
     parent = list(range(n))
 
@@ -44,26 +51,30 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
         if ra != rb:
             parent[rb] = ra
 
-    entity_to_idx: Dict[str, int] = {}
+    ip_to_idx: Dict[str, int] = {}
+    user_to_idx: Dict[str, int] = {}
     compromise_indices: List[int] = []
 
     for i, t in enumerate(threats):
-        keys: Set[str] = set()
-        if t.get("ip"):
-            keys.add(f"ip:{t['ip']}")
-        if t.get("user"):
-            keys.add(f"user:{t['user']}")
-        for u in t.get("users") or []:
-            if u:
-                keys.add(f"user:{u}")
-
-        for key in keys:
-            if key in entity_to_idx:
-                union(i, entity_to_idx[key])
+        ip = t.get("ip")
+        if ip:
+            if ip in ip_to_idx:
+                union(i, ip_to_idx[ip])
             else:
-                entity_to_idx[key] = i
+                ip_to_idx[ip] = i
 
-        if t.get("threat") in {"Brute Force Compromise", "Privilege Escalation"}:
+        # Only merge by username if it's a specific non-generic compromised account
+        user = (t.get("user") or "").strip()
+        if user and user.lower() not in GENERIC_USERNAMES and t.get("threat") in {
+            "Brute Force Compromise", "Impossible Travel", "Privilege Escalation"
+        }:
+            ukey = user.lower()
+            if ukey in user_to_idx:
+                union(i, user_to_idx[ukey])
+            else:
+                user_to_idx[ukey] = i
+
+        if t.get("threat") in {"Brute Force Compromise"}:
             compromise_indices.append(i)
 
     # Link host-level post-exploitation events (no IP) to the primary compromise chain
@@ -79,8 +90,7 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
 
     groups: Dict[int, List[dict]] = {}
     for i, t in enumerate(threats):
-        root = find(i)
-        groups.setdefault(root, []).append(t)
+        groups.setdefault(find(i), []).append(t)
 
     incidents: List[dict] = []
     for idx, members in enumerate(groups.values(), start=1):
@@ -105,10 +115,9 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
             }
         )
         mitre_ids = sorted(
-            {m["mitre_id"] for m in members if m.get("mitre_id") and m["mitre_id"] != "Unknown"}
+            {m["mitre_id"] for m in members if m.get("mitre_id") and m.get("mitre_id") != "Unknown"}
         )
 
-        # Boost narrative title if multi-stage attack detected
         if len(kill_chain) >= 3:
             title = f"Multi-Stage Attack Chain ({len(kill_chain)} kill-chain stages)"
         elif any(m.get("threat") == "Brute Force Compromise" for m in members):
@@ -118,10 +127,14 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
         else:
             title = members[0].get("threat", "Security Incident")
 
+        link_basis = (
+            f"Shared IP {', '.join(source_ips)}"
+            if len(source_ips) == 1
+            else (f"Linked IPs {', '.join(source_ips[:3])}" if source_ips else "Host-level events")
+        )
         summary = (
-            f"Correlated {len(members)} finding(s) across "
-            f"{' → '.join(kill_chain) if kill_chain else 'security events'}"
-            + (f" involving IP(s) {', '.join(source_ips[:3])}" if source_ips else "")
+            f"{link_basis} — {len(members)} finding(s)"
+            + (f" across {' → '.join(kill_chain)}" if kill_chain else "")
             + "."
         )
 

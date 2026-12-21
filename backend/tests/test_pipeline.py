@@ -62,7 +62,7 @@ def test_attack_log_triggers_all_expected_threat_categories():
     assert "SSH Key Manipulation" in names
     assert "Persistence via Cron Job" in names
     assert "Log Clearing" in names
-    assert "Vulnerability Scanning" in names
+    assert "SSH Pre-Auth Probing" in names
     assert "Impossible Travel" in names
 
     # Every threat must have risk score, severity, and MITRE mapping
@@ -89,9 +89,9 @@ def test_test_logs_catches_invalid_user_bruteforce_and_compromise():
     events = parse_linux_auth_log(str(SAMPLE_DIR / "test_logs.log"))
     threats = detect_bruteforce(events)
     names = {t["threat"] for t in threats}
-    assert "Brute Force Attack" in names
+    assert "Password Spraying" in names
     assert "Brute Force Compromise" in names
-    bf = next(t for t in threats if t["threat"] == "Brute Force Attack")
+    bf = next(t for t in threats if t["threat"] == "Password Spraying")
     assert bf["failed_attempts"] == 8
 
 

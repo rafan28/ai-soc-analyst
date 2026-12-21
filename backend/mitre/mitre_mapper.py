@@ -2,9 +2,19 @@ from typing import List
 
 MITRE_MAPPING = {
     "Brute Force Attack": {
-        "id": "T1110",
-        "name": "Brute Force",
+        "id": "T1110.001",
+        "name": "Brute Force: Password Guessing",
         "tactic": "Credential Access",
+    },
+    "Password Spraying": {
+        "id": "T1110.003",
+        "name": "Brute Force: Password Spraying",
+        "tactic": "Credential Access",
+    },
+    "SSH Pre-Auth Probing": {
+        "id": "T1595",
+        "name": "Active Scanning (Pre-Auth Probing)",
+        "tactic": "Reconnaissance",
     },
     "Brute Force Compromise": {
         "id": "T1078",

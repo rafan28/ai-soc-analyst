@@ -103,18 +103,18 @@ def load_model(artifact_path: Path = ARTIFACT_PATH) -> Dict:
 
 
 def _explain_deviation(row: np.ndarray, means: np.ndarray, stds: np.ndarray) -> List[str]:
-    """Return top 3 behavioral features that deviated most above the benign baseline."""
+    """Return top 3 behavioral features compared plainly against the benign baseline mean."""
     z_scores = (row - means) / stds
     ranked = sorted(
-        [(FEATURE_NAMES[i], float(z_scores[i]), float(row[i])) for i in range(len(FEATURE_NAMES))],
+        [(FEATURE_NAMES[i], float(z_scores[i]), float(row[i]), float(means[i])) for i in range(len(FEATURE_NAMES))],
         key=lambda item: item[1],
         reverse=True,
     )
     explanations = []
-    for name, z, val in ranked[:3]:
-        if z >= 1.5:
+    for name, z, val, baseline in ranked[:3]:
+        if z >= 1.5 and val > baseline:
             label = name.replace("_", " ")
-            explanations.append(f"{label}={val:.2f} (+{z:.1f}σ)")
+            explanations.append(f"{label}={val:.1f} (baseline ~{baseline:.1f})")
     return explanations
 
 
