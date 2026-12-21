@@ -12,7 +12,9 @@ function MitrePage() {
   const [query, setQuery] = useState("");
   const techniques = selectMitreTechniques(state);
   const filtered = techniques.filter((technique) =>
-    `${technique.id} ${technique.name ?? ""}`.toLowerCase().includes(query.toLowerCase()),
+    `${technique.id} ${technique.name ?? ""} ${technique.tactic ?? ""}`
+      .toLowerCase()
+      .includes(query.toLowerCase()),
   );
   return (
     <>
@@ -35,7 +37,7 @@ function MitrePage() {
                 <input
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search detected techniques"
+                  placeholder="Search detected techniques or tactics"
                   className="h-10 w-full rounded-lg border border-border bg-card/60 pl-9 pr-3 text-sm outline-none focus:border-primary/50"
                 />
               </div>
@@ -59,6 +61,11 @@ function MitrePage() {
                         <h2 className="mt-2 text-base font-semibold">
                           {technique.name ?? "Technique name not provided"}
                         </h2>
+                        {technique.tactic && (
+                          <p className="mt-1 text-[11px] uppercase tracking-wider text-muted-foreground">
+                            {technique.tactic}
+                          </p>
+                        )}
                       </div>
                       <SeverityBadge severity={technique.severity} />
                     </div>

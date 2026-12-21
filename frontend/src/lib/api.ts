@@ -1,6 +1,15 @@
-import type { AnalyzeResponse, Severity, Threat, TimelineEvent } from "./types";
+import type {
+  AnalysisSummary,
+  AnalyzeResponse,
+  ReportSource,
+  SampleLogInfo,
+  Severity,
+  Threat,
+  TimelineEvent,
+} from "./types";
 
-const API_URL = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000";
+const API_URL = (import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+const REQUEST_TIMEOUT_MS = 45_000;
 
 function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -8,6 +17,16 @@ function object(value: unknown): Record<string, unknown> {
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function num(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
 }
 
 function severity(value: unknown): Severity {
@@ -20,8 +39,11 @@ function severity(value: unknown): Severity {
     : "unknown";
 }
 
-function number(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+function reportSource(value: unknown): ReportSource | undefined {
+  if (value === "ollama" || value === "gemini" || value === "deterministic_fallback") {
+    return value;
+  }
+  return undefined;
 }
 
 function normalizeThreat(value: unknown, index: number): Threat {
@@ -29,16 +51,30 @@ function normalizeThreat(value: unknown, index: number): Threat {
   const name = text(raw.threat) ?? text(raw.name) ?? "Unnamed detection";
   const sourceIp = text(raw.ip) ?? text(raw.sourceIp);
   const mitreId = text(raw.mitre_id) ?? text(raw.mitreId) ?? text(raw.mitre);
-  const riskScore = number(raw.risk_score) ?? number(raw.riskScore);
+  const mitreTactic = text(raw.mitre_tactic) ?? text(raw.mitreTactic);
+  const confidenceRaw = text(raw.confidence)?.toLowerCase();
+  const confidence =
+    confidenceRaw === "high" || confidenceRaw === "medium" || confidenceRaw === "low"
+      ? confidenceRaw
+      : undefined;
+
   return {
     id: text(raw.id) ?? `${name}-${sourceIp ?? "source"}-${index}`,
     name,
     severity: severity(raw.severity),
+    riskScore: num(raw.risk_score) ?? num(raw.riskScore),
+    confidence,
     sourceIp,
+    user: text(raw.user),
+    users: stringList(raw.users),
+    failedAttempts: num(raw.failed_attempts) ?? num(raw.failedAttempts),
+    fromCountry: text(raw.from_country) ?? text(raw.fromCountry),
+    toCountry: text(raw.to_country) ?? text(raw.toCountry),
     mitreId: mitreId === "Unknown" ? undefined : mitreId,
     mitreName: text(raw.mitre_name) ?? text(raw.mitreName),
-    riskScore,
-    description: text(raw.description),
+    mitreTactic: mitreTactic === "Unknown" ? undefined : mitreTactic,
+    description: text(raw.details) ?? text(raw.description),
+    evidence: stringList(raw.evidence),
     timestamp: text(raw.timestamp),
   };
 }
@@ -47,28 +83,40 @@ function normalizeTimelineEvent(value: unknown): TimelineEvent | null {
   const raw = object(value);
   const description = text(raw.description) ?? text(raw.event);
   if (!description) return null;
+  const mitreId = text(raw.mitre_id) ?? text(raw.mitreId);
   return {
     description,
     timestamp: text(raw.timestamp),
+    service: text(raw.service),
+    severity: severity(raw.severity),
     user: text(raw.user),
     ip: text(raw.ip),
+    mitreId: mitreId === "Unknown" ? undefined : mitreId,
   };
 }
 
-export async function analyzeLog(file: File, signal?: AbortSignal): Promise<AnalyzeResponse> {
-  const formData = new FormData();
-  formData.append("file", file);
+function normalizeSummary(value: unknown): AnalysisSummary | undefined {
+  const raw = object(value);
+  const totalLines = num(raw.total_lines);
+  if (totalLines === undefined) return undefined;
+  return {
+    totalLines,
+    parsedEvents: num(raw.parsed_events) ?? 0,
+    totalThreats: num(raw.total_threats) ?? 0,
+    criticalCount: num(raw.critical_count) ?? 0,
+    highCount: num(raw.high_count) ?? 0,
+    mediumCount: num(raw.medium_count) ?? 0,
+    lowCount: num(raw.low_count) ?? 0,
+    maxRiskScore: num(raw.max_risk_score) ?? 0,
+    uniqueSourceIps: stringList(raw.unique_source_ips),
+    mitreTechniques: stringList(raw.mitre_techniques),
+  };
+}
 
-  let response: Response;
-  try {
-    response = await fetch(`${API_URL}/analyze`, { method: "POST", body: formData, signal });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    throw new Error(
-      "Cannot reach the analysis backend. Confirm FastAPI is running on port 8000 and try again.",
-    );
-  }
-
+async function parseAnalyzeResponse(
+  response: Response,
+  fallbackFilename: string,
+): Promise<AnalyzeResponse> {
   let payload: unknown;
   try {
     payload = await response.json();
@@ -94,6 +142,82 @@ export async function analyzeLog(file: File, signal?: AbortSignal): Promise<Anal
       .map(normalizeTimelineEvent)
       .filter((event): event is TimelineEvent => event !== null),
     aiReport: text(raw.ai_report) ?? "",
-    filename: text(raw.filename) ?? file.name,
+    reportSource: reportSource(raw.report_source),
+    aiWarning: text(raw.ai_warning),
+    summary: normalizeSummary(raw.summary),
+    filename: text(raw.filename) ?? fallbackFilename,
   };
+}
+
+async function fetchWithTimeout(
+  input: string,
+  init: RequestInit = {},
+  externalSignal?: AbortSignal,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener("abort", onExternalAbort);
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      if (externalSignal?.aborted) throw error;
+      throw new Error("The analysis request timed out. Please try again.");
+    }
+    throw new Error(
+      `Cannot reach the analysis backend (${API_URL}). Confirm FastAPI is running and try again.`,
+    );
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+export async function analyzeLog(file: File, signal?: AbortSignal): Promise<AnalyzeResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetchWithTimeout(
+    `${API_URL}/analyze`,
+    { method: "POST", body: formData },
+    signal,
+  );
+  return parseAnalyzeResponse(response, file.name);
+}
+
+export async function fetchSampleLogs(): Promise<SampleLogInfo[]> {
+  try {
+    const response = await fetch(`${API_URL}/samples`);
+    if (!response.ok) return [];
+    const data: unknown = await response.json();
+    if (!Array.isArray(data)) return [];
+    return data
+      .map((item) => {
+        const raw = object(item);
+        const name = text(raw.name);
+        if (!name) return null;
+        return {
+          name,
+          sizeBytes: num(raw.size_bytes) ?? 0,
+          description: text(raw.description) ?? "Sample Linux auth log.",
+        };
+      })
+      .filter((item): item is SampleLogInfo => item !== null);
+  } catch {
+    return [];
+  }
+}
+
+export async function analyzeSampleLog(
+  sampleName: string,
+  signal?: AbortSignal,
+): Promise<AnalyzeResponse> {
+  const response = await fetchWithTimeout(
+    `${API_URL}/analyze/sample/${encodeURIComponent(sampleName)}`,
+    { method: "POST" },
+    signal,
+  );
+  return parseAnalyzeResponse(response, sampleName);
 }
