@@ -28,9 +28,9 @@ export const Route = createFileRoute("/dashboard/")({ component: DashboardOvervi
 
 const SEVERITY_COLORS: Record<string, string> = {
   critical: "#ef4444",
-  high: "#f97316",
+  high: "#f59e0b",
   medium: "#eab308",
-  low: "#38bdf8",
+  low: "#34d399",
 };
 
 function DashboardOverview() {
@@ -147,8 +147,8 @@ function DashboardOverview() {
                   <YAxis allowDecimals={false} tick={{ fill: "#94a3b8", fontSize: 12 }} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: "#0f172a",
-                      border: "1px solid rgba(148,163,184,0.25)",
+                      backgroundColor: "#111614",
+                      border: "1px solid rgba(52,211,153,0.28)",
                       borderRadius: "8px",
                       fontSize: "12px",
                     }}
@@ -183,8 +183,8 @@ function DashboardOverview() {
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: "#0f172a",
-                      border: "1px solid rgba(148,163,184,0.25)",
+                      backgroundColor: "#111614",
+                      border: "1px solid rgba(52,211,153,0.28)",
                       borderRadius: "8px",
                       fontSize: "12px",
                     }}

@@ -48,7 +48,7 @@ function Report({ content }: { content: string }) {
         const heading =
           value.match(/^#{1,4}\s+(.+)$/) ??
           value.match(
-            /^(?:\d+[.)]\s+)?(Executive Summary|Threat Assessment|MITRE(?: ATT&CK)? Analysis|Recommended Actions|Recommendations|Indicators of Compromise)\s*:?[\s]*$/i,
+            /^(?:\d+[.)]\s+)?(Executive Summary|Campaign Overview|Threat Assessment|MITRE(?: ATT&CK)? Analysis|Recommended Actions|Recommendations|Indicators of Compromise|Operational & Coverage Notes)\s*:?[\s]*$/i,
           );
         if (heading)
           return (
