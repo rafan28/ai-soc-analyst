@@ -1,8 +1,9 @@
-from parsers.linux_auth_parser import parse_linux_auth_log
-from detectors.brute_force_detector import detect_bruteforce
+from pathlib import Path
 
-events = parse_linux_auth_log("sample_logs/linux_auth.log")
+from backend.detectors.bruteforce_detector import detect_bruteforce
+from backend.parsers.linux_auth_parser import parse_linux_auth_log
 
-threats = detect_bruteforce(events)
-
-print(threats)
+if __name__ == "__main__":
+    sample_path = Path(__file__).resolve().parents[1] / "sample_logs" / "linux_auth.log"
+    events = parse_linux_auth_log(str(sample_path))
+    print(detect_bruteforce(events))
