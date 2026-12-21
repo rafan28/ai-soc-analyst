@@ -4,6 +4,21 @@ export type ReportSource = "ollama" | "gemini" | "deterministic_fallback";
 
 export type DetectionSource = "rule_engine" | "ml_isolation_forest";
 
+export type TriageStatus = "open" | "investigating" | "resolved" | "false_positive";
+
+export interface HistoryRecordSummary {
+  id: string;
+  filename: string;
+  createdAt: string;
+  status: TriageStatus;
+  notes: string;
+  totalThreats: number;
+  mlAnomaliesCount: number;
+  incidentsCount: number;
+  maxRiskScore: number;
+  reportSource: string;
+}
+
 export interface Threat {
   id: string;
   name: string;
@@ -82,6 +97,7 @@ export interface AnalysisSummary {
 }
 
 export interface AnalyzeResponse {
+  runId?: string;
   threats: Threat[];
   incidents: IncidentGroup[];
   ragSources: RagSource[];

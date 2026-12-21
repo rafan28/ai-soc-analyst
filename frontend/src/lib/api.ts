@@ -2,6 +2,7 @@ import type {
   AnalysisSummary,
   AnalyzeResponse,
   DetectionSource,
+  HistoryRecordSummary,
   IncidentGroup,
   RagSource,
   ReportSource,
@@ -9,6 +10,7 @@ import type {
   Severity,
   Threat,
   TimelineEvent,
+  TriageStatus,
 } from "./types";
 
 const API_URL = (import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
@@ -182,6 +184,7 @@ async function parseAnalyzeResponse(
   }
 
   return {
+    runId: text(raw.run_id) ?? text(raw.runId),
     threats: raw.threats.map(normalizeThreat),
     incidents: Array.isArray(raw.incidents) ? raw.incidents.map(normalizeIncident) : [],
     ragSources: Array.isArray(raw.rag_sources)
@@ -269,4 +272,100 @@ export async function analyzeSampleLog(
     signal,
   );
   return parseAnalyzeResponse(response, sampleName);
+}
+
+function triageStatus(value: unknown): TriageStatus {
+  if (
+    value === "open" ||
+    value === "investigating" ||
+    value === "resolved" ||
+    value === "false_positive"
+  ) {
+    return value;
+  }
+  return "open";
+}
+
+function normalizeHistoryItem(value: unknown): HistoryRecordSummary | null {
+  const raw = object(value);
+  const id = text(raw.id);
+  const filename = text(raw.filename);
+  if (!id || !filename) return null;
+  return {
+    id,
+    filename,
+    createdAt: text(raw.created_at) ?? "",
+    status: triageStatus(raw.status),
+    notes: text(raw.notes) ?? "",
+    totalThreats: num(raw.total_threats) ?? 0,
+    mlAnomaliesCount: num(raw.ml_anomalies_count) ?? 0,
+    incidentsCount: num(raw.incidents_count) ?? 0,
+    maxRiskScore: num(raw.max_risk_score) ?? 0,
+    reportSource: text(raw.report_source) ?? "deterministic_fallback",
+  };
+}
+
+export async function fetchHistory(): Promise<HistoryRecordSummary[]> {
+  const response = await fetchWithTimeout(`${API_URL}/history`);
+  if (!response.ok) {
+    throw new Error(`Failed to load analysis history (HTTP ${response.status}).`);
+  }
+  const data: unknown = await response.json();
+  if (!Array.isArray(data)) return [];
+  return data
+    .map(normalizeHistoryItem)
+    .filter((item): item is HistoryRecordSummary => item !== null);
+}
+
+export async function loadHistoryRun(runId: string): Promise<AnalyzeResponse> {
+  const response = await fetchWithTimeout(`${API_URL}/history/${encodeURIComponent(runId)}`);
+  if (!response.ok) {
+    throw new Error(`Failed to load run ${runId} (HTTP ${response.status}).`);
+  }
+  const raw = object(await response.json());
+  const payload = object(raw.payload);
+  return {
+    runId: text(payload.run_id) ?? runId,
+    threats: Array.isArray(payload.threats) ? payload.threats.map(normalizeThreat) : [],
+    incidents: Array.isArray(payload.incidents) ? payload.incidents.map(normalizeIncident) : [],
+    ragSources: Array.isArray(payload.rag_sources)
+      ? payload.rag_sources.map(normalizeRagSource).filter((s): s is RagSource => s !== null)
+      : [],
+    timeline: Array.isArray(payload.timeline)
+      ? payload.timeline
+          .map(normalizeTimelineEvent)
+          .filter((e): e is TimelineEvent => e !== null)
+      : [],
+    aiReport: text(payload.ai_report) ?? "",
+    reportSource: reportSource(payload.report_source),
+    aiWarning: text(payload.ai_warning),
+    summary: normalizeSummary(payload.summary),
+    filename: text(payload.filename) ?? text(raw.filename) ?? "saved.log",
+  };
+}
+
+export async function updateHistoryTriage(
+  runId: string,
+  status: TriageStatus,
+): Promise<HistoryRecordSummary> {
+  const response = await fetchWithTimeout(`${API_URL}/history/${encodeURIComponent(runId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to update status (HTTP ${response.status}).`);
+  }
+  const normalized = normalizeHistoryItem(await response.json());
+  if (!normalized) throw new Error("Invalid history response.");
+  return normalized;
+}
+
+export async function deleteHistoryRun(runId: string): Promise<void> {
+  const response = await fetchWithTimeout(`${API_URL}/history/${encodeURIComponent(runId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to delete run ${runId} (HTTP ${response.status}).`);
+  }
 }

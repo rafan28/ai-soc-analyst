@@ -1,5 +1,13 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Brain, Clock, FileSearch, LayoutDashboard, ShieldAlert, Target } from "lucide-react";
+import {
+  Brain,
+  Clock,
+  FileSearch,
+  History,
+  LayoutDashboard,
+  ShieldAlert,
+  Target,
+} from "lucide-react";
 import { Logo } from "@/components/brand/Logo";
 
 const nav = [
@@ -9,6 +17,7 @@ const nav = [
   { to: "/dashboard/timeline", label: "Attack Timeline", icon: Clock, exact: false },
   { to: "/dashboard/mitre", label: "MITRE ATT&CK", icon: Target, exact: false },
   { to: "/dashboard/investigation", label: "AI Investigation", icon: Brain, exact: false },
+  { to: "/dashboard/history", label: "History", icon: History, exact: false },
 ] as const;
 
 function Navigation({ mobile = false }: { mobile?: boolean }) {

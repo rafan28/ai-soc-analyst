@@ -16,6 +16,7 @@ import { Route as DashboardTimelineRouteImport } from './routes/dashboard.timeli
 import { Route as DashboardThreatsRouteImport } from './routes/dashboard.threats'
 import { Route as DashboardMitreRouteImport } from './routes/dashboard.mitre'
 import { Route as DashboardInvestigationRouteImport } from './routes/dashboard.investigation'
+import { Route as DashboardHistoryRouteImport } from './routes/dashboard.history'
 import { Route as DashboardAnalysisRouteImport } from './routes/dashboard.analysis'
 
 const DashboardRoute = DashboardRouteImport.update({
@@ -53,6 +54,11 @@ const DashboardInvestigationRoute = DashboardInvestigationRouteImport.update({
   path: '/investigation',
   getParentRoute: () => DashboardRoute,
 } as any)
+const DashboardHistoryRoute = DashboardHistoryRouteImport.update({
+  id: '/history',
+  path: '/history',
+  getParentRoute: () => DashboardRoute,
+} as any)
 const DashboardAnalysisRoute = DashboardAnalysisRouteImport.update({
   id: '/analysis',
   path: '/analysis',
@@ -63,6 +69,7 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/dashboard': typeof DashboardRouteWithChildren
   '/dashboard/analysis': typeof DashboardAnalysisRoute
+  '/dashboard/history': typeof DashboardHistoryRoute
   '/dashboard/investigation': typeof DashboardInvestigationRoute
   '/dashboard/mitre': typeof DashboardMitreRoute
   '/dashboard/threats': typeof DashboardThreatsRoute
@@ -72,6 +79,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/dashboard/analysis': typeof DashboardAnalysisRoute
+  '/dashboard/history': typeof DashboardHistoryRoute
   '/dashboard/investigation': typeof DashboardInvestigationRoute
   '/dashboard/mitre': typeof DashboardMitreRoute
   '/dashboard/threats': typeof DashboardThreatsRoute
@@ -83,6 +91,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/dashboard': typeof DashboardRouteWithChildren
   '/dashboard/analysis': typeof DashboardAnalysisRoute
+  '/dashboard/history': typeof DashboardHistoryRoute
   '/dashboard/investigation': typeof DashboardInvestigationRoute
   '/dashboard/mitre': typeof DashboardMitreRoute
   '/dashboard/threats': typeof DashboardThreatsRoute
@@ -95,6 +104,7 @@ export interface FileRouteTypes {
     | '/'
     | '/dashboard'
     | '/dashboard/analysis'
+    | '/dashboard/history'
     | '/dashboard/investigation'
     | '/dashboard/mitre'
     | '/dashboard/threats'
@@ -104,6 +114,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/dashboard/analysis'
+    | '/dashboard/history'
     | '/dashboard/investigation'
     | '/dashboard/mitre'
     | '/dashboard/threats'
@@ -114,6 +125,7 @@ export interface FileRouteTypes {
     | '/'
     | '/dashboard'
     | '/dashboard/analysis'
+    | '/dashboard/history'
     | '/dashboard/investigation'
     | '/dashboard/mitre'
     | '/dashboard/threats'
@@ -177,6 +189,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardInvestigationRouteImport
       parentRoute: typeof DashboardRoute
     }
+    '/dashboard/history': {
+      id: '/dashboard/history'
+      path: '/history'
+      fullPath: '/dashboard/history'
+      preLoaderRoute: typeof DashboardHistoryRouteImport
+      parentRoute: typeof DashboardRoute
+    }
     '/dashboard/analysis': {
       id: '/dashboard/analysis'
       path: '/analysis'
@@ -189,6 +208,7 @@ declare module '@tanstack/react-router' {
 
 interface DashboardRouteChildren {
   DashboardAnalysisRoute: typeof DashboardAnalysisRoute
+  DashboardHistoryRoute: typeof DashboardHistoryRoute
   DashboardInvestigationRoute: typeof DashboardInvestigationRoute
   DashboardMitreRoute: typeof DashboardMitreRoute
   DashboardThreatsRoute: typeof DashboardThreatsRoute
@@ -198,6 +218,7 @@ interface DashboardRouteChildren {
 
 const DashboardRouteChildren: DashboardRouteChildren = {
   DashboardAnalysisRoute: DashboardAnalysisRoute,
+  DashboardHistoryRoute: DashboardHistoryRoute,
   DashboardInvestigationRoute: DashboardInvestigationRoute,
   DashboardMitreRoute: DashboardMitreRoute,
   DashboardThreatsRoute: DashboardThreatsRoute,
