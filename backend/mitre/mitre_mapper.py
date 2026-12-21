@@ -11,14 +11,39 @@ MITRE_MAPPING = {
         "name": "Brute Force: Password Spraying",
         "tactic": "Credential Access",
     },
-    "SSH Pre-Auth Probing": {
-        "id": "T1595",
-        "name": "Active Scanning (Pre-Auth Probing)",
-        "tactic": "Reconnaissance",
+    "FTP Brute Force": {
+        "id": "T1110.001",
+        "name": "Brute Force: Password Guessing (FTP)",
+        "tactic": "Credential Access",
+    },
+    "Kerberos Auth Failure Burst": {
+        "id": "T1110",
+        "name": "Brute Force (Kerberos / klogind)",
+        "tactic": "Credential Access",
+    },
+    "FTP Connection Flood": {
+        "id": "T1498",
+        "name": "Network Denial of Service / Connection Flood (FTP)",
+        "tactic": "Impact",
     },
     "Brute Force Compromise": {
         "id": "T1078",
         "name": "Valid Accounts",
+        "tactic": "Initial Access",
+    },
+    "Suspicious Session Burst": {
+        "id": "T1078",
+        "name": "Valid Accounts (Rapid PAM Session Burst)",
+        "tactic": "Initial Access",
+    },
+    "Unverified Successful Login": {
+        "id": "T1078",
+        "name": "Valid Accounts (Source IP Unknown)",
+        "tactic": "Initial Access",
+    },
+    "Root Console Login": {
+        "id": "T1078",
+        "name": "Valid Accounts (Local Console Root Login)",
         "tactic": "Initial Access",
     },
     "Impossible Travel": {
@@ -44,6 +69,11 @@ MITRE_MAPPING = {
     "Vulnerability Scanning": {
         "id": "T1595.002",
         "name": "Active Scanning: Vulnerability Scanning",
+        "tactic": "Reconnaissance",
+    },
+    "SSH Pre-Auth Probing": {
+        "id": "T1595",
+        "name": "Active Scanning (Pre-Auth Probing)",
         "tactic": "Reconnaissance",
     },
     "Persistence via Cron Job": {

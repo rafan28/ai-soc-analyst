@@ -5,7 +5,7 @@ from typing import List
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.correlation.correlator import correlate_incidents
+from backend.correlation.correlator import build_campaigns, correlate_incidents
 from backend.db.database import (
     delete_analysis_run,
     get_analysis_run,
@@ -19,6 +19,8 @@ from backend.detectors.cron_persistence_detector import detect_cron_persistence
 from backend.detectors.impossible_travel_detector import detect_impossible_travel
 from backend.detectors.log_clearing_detector import detect_log_clearing
 from backend.detectors.privilege_escalation_detector import detect_privilege_escalation
+from backend.detectors.service_abuse_detector import detect_service_abuse
+from backend.detectors.session_anomaly_detector import detect_session_anomalies
 from backend.detectors.ssh_key_manipulation_detector import detect_ssh_key_manipulation
 from backend.detectors.vulnerability_scanning_detector import detect_vulnerability_scanning
 from backend.detectors.web_exploit_detector import detect_web_exploit
@@ -64,6 +66,8 @@ ALLOWED_ORIGINS = [
 
 DETECTORS = (
     detect_bruteforce,
+    detect_session_anomalies,
+    detect_service_abuse,
     detect_cron_persistence,
     detect_impossible_travel,
     detect_log_clearing,
@@ -135,11 +139,12 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
     # 2. Hybrid ML behavioral anomaly layer (IsolationForest)
     threats.extend(detect_anomalies_ml(events))
 
-    # 3. Score risk, map MITRE ATT&CK, reconstruct timeline, correlate incidents
+    # 3. Score risk, map MITRE ATT&CK, reconstruct timeline, correlate incidents & campaigns
     threats = score_severity(threats)
     threats = map_mitre(threats)
     timeline = generate_timeline(events)
     incidents = correlate_incidents(threats)
+    campaigns = build_campaigns(threats)
     summary = _build_summary(len(lines), events, threats, incidents)
 
     # 4. RAG playbook retrieval & investigation report generation
@@ -150,6 +155,7 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
         incidents=incidents,
         rag_sources=rag_sources,
         events=events,
+        campaigns=campaigns,
     )
 
     response = AnalyzeResponse(

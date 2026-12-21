@@ -33,6 +33,36 @@ def generate_timeline(events: List[dict]) -> List[dict]:
                 "ip": ip,
                 "mitre_id": "T1110",
             })
+        elif etype == "kerberos_auth_failure":
+            timeline.append({
+                "timestamp": ts,
+                "description": f"Kerberos (klogind) authentication failure from '{ip or 'unknown'}'",
+                "service": service,
+                "severity": "High",
+                "user": user,
+                "ip": ip,
+                "mitre_id": "T1110",
+            })
+        elif etype == "ftp_auth_failure":
+            timeline.append({
+                "timestamp": ts,
+                "description": f"FTP authentication failure from '{ip or 'unknown'}'",
+                "service": service,
+                "severity": "Medium",
+                "user": user,
+                "ip": ip,
+                "mitre_id": "T1110.001",
+            })
+        elif etype == "console_login":
+            timeline.append({
+                "timestamp": ts,
+                "description": f"Local console root login ({msg[:60]})",
+                "service": service,
+                "severity": "Medium",
+                "user": user or "root",
+                "ip": None,
+                "mitre_id": "T1078",
+            })
         elif etype == "successful_login":
             prior_failures = failed_count_by_ip.get(ip, 0) if ip else 0
             if prior_failures >= 3:
@@ -46,6 +76,16 @@ def generate_timeline(events: List[dict]) -> List[dict]:
                     "severity": "Critical",
                     "user": user,
                     "ip": ip,
+                    "mitre_id": "T1078",
+                })
+            elif event.get("auth_source") == "pam_session":
+                timeline.append({
+                    "timestamp": ts,
+                    "description": f"PAM sshd session opened for '{user or 'unknown'}' (source IP not logged)",
+                    "service": service,
+                    "severity": "Medium",
+                    "user": user,
+                    "ip": None,
                     "mitre_id": "T1078",
                 })
             else:

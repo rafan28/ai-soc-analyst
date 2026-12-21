@@ -9,9 +9,15 @@ BASE_RISK_SCORES = {
     "Persistence via Cron Job": 76,
     "Privilege Escalation": 72,
     "Web Application Exploit": 68,
-    "Brute Force Attack": 45,
+    "Suspicious Session Burst": 68,
+    "Unverified Successful Login": 55,
+    "FTP Brute Force": 50,
+    "Kerberos Auth Failure Burst": 48,
+    "FTP Connection Flood": 44,
     "Password Spraying": 48,
+    "Brute Force Attack": 45,
     "Vulnerability Scanning": 42,
+    "Root Console Login": 40,
     "SSH Pre-Auth Probing": 32,
     "Anomalous IP Behavior": 30,
 }
@@ -30,7 +36,7 @@ def _score_to_severity(score: int) -> str:
 def score_severity(threats: List[dict]) -> List[dict]:
     """
     Score severity primarily on real security impact (attempt volume, root targeting,
-    post-failure compromise, evasion/persistence), NOT raw ML baseline deviation alone.
+    post-failure compromise, evasion/persistence, flood rate), NOT raw ML outlier scores alone.
     """
     for threat in threats:
         attack_type = threat.get("threat", "")
@@ -41,7 +47,6 @@ def score_severity(threats: List[dict]) -> List[dict]:
         targets_root = user == "root" or "root" in users
 
         if attack_type == "Anomalous IP Behavior":
-            # Strictly cap ML-only findings by actual observed failure volume & impact
             fails = failed_attempts if isinstance(failed_attempts, int) else 0
             if fails >= 100:
                 score = 72 if targets_root else 65
@@ -52,8 +57,16 @@ def score_severity(threats: List[dict]) -> List[dict]:
             elif fails >= 3:
                 score = 38
             else:
-                # 0-2 failed attempts: never Critical/High from ML outlier score alone
                 score = 25
+        elif attack_type == "FTP Connection Flood":
+            peak = int(threat.get("peak_per_sec") or 0)
+            total = int(threat.get("event_count") or 0)
+            if peak >= 15 or total >= 200:
+                score = 62
+            elif peak >= 8 or total >= 50:
+                score = 52
+            else:
+                score = 44
         elif isinstance(failed_attempts, int):
             if failed_attempts >= 100:
                 score += 42
@@ -68,7 +81,7 @@ def score_severity(threats: List[dict]) -> List[dict]:
             elif failed_attempts >= 3:
                 score += 6
 
-        if targets_root and attack_type not in {"Anomalous IP Behavior", "SSH Pre-Auth Probing"}:
+        if targets_root and attack_type not in {"Anomalous IP Behavior", "SSH Pre-Auth Probing", "Root Console Login"}:
             score += 5
 
         details = (threat.get("details") or "").lower()
@@ -78,10 +91,12 @@ def score_severity(threats: List[dict]) -> List[dict]:
             score += 15
         if "rapid ip change" in details:
             score -= 8
+        if "also targeted by failed logins" in details:
+            score += 8
 
         risk_score = max(5, min(100, int(round(score))))
         threat["risk_score"] = risk_score
         threat["severity"] = _score_to_severity(risk_score)
 
-    threats.sort(key=lambda t: (t.get("risk_score", 0), t.get("failed_attempts") or 0), reverse=True)
+    threats.sort(key=lambda t: (t.get("risk_score", 0), t.get("failed_attempts") or t.get("event_count") or 0), reverse=True)
     return threats

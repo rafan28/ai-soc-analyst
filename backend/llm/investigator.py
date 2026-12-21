@@ -6,13 +6,14 @@ from typing import List, Optional, Tuple
 import httpx
 
 from backend.llm.prompts import INVESTIGATION_PROMPT
-from backend.parsers.linux_auth_parser import parse_timestamp_to_dt
+from backend.parsers.linux_auth_parser import is_ip_address, parse_timestamp_to_dt
 
 MITRE_REMEDIATIONS = {
-    "T1110": "Block offending source IPs via firewall/fail2ban, enforce SSH key-only auth, and disable direct root password login (`PermitRootLogin no`).",
-    "T1110.001": "Password Guessing: block top offending IPs, enforce SSH key-only authentication, and set `PermitRootLogin no`.",
+    "T1110": "Block offending source IPs via firewall/fail2ban, enforce SSH key-only/strong auth, and review Kerberos/SSH logs.",
+    "T1110.001": "Password Guessing: block top offending numeric IPs, enforce SSH key-only authentication, and set `PermitRootLogin no`.",
     "T1110.003": "Password Spraying: enforce account lockout/rate limiting (`fail2ban`), MFA, and audit weak passwords across all targeted accounts.",
-    "T1078": "Reset credentials for affected accounts, terminate active SSH sessions (`pkill -u <user>`), review login history (`last`), and enforce MFA/bastion access.",
+    "T1498": "FTP Connection Flood: rate-limit port 21, disable anonymous/unused FTP in favor of SFTP, and monitor for denial-of-service impact.",
+    "T1078": "Reset credentials for affected accounts, terminate unexpected sessions (`pkill -u <user>`), review login history (`last`), and enforce MFA/bastion access.",
     "T1548.003": "Audit `/etc/sudoers` and `/etc/sudoers.d/`, verify unauthorized privilege transitions, and restrict `sudo` permissions to least privilege.",
     "T1070.002": "Preserve remaining logs immediately, forward logs to an immutable remote SIEM/syslog server, and inspect filesystem metadata for tampering.",
     "T1190": "Inspect web/SSH ingress for exposed services, patch vulnerable applications, and deploy WAF / strict input validation rules.",
@@ -24,104 +25,172 @@ MITRE_REMEDIATIONS = {
 
 
 def _extract_telemetry_facts(events: Optional[List[dict]]) -> dict:
-    """Deterministically extract time window, hosts, Accepted logins, active attackers, and ALL IOCs."""
+    """
+    Deterministically extract time window, year source, target hosts, ALL successful logins
+    (OpenSSH Accepted + PAM session opened + console logins), Kerberos/FTP/SSH IOCs,
+    separated numeric IPs vs hostnames, active attackers, and operational notes.
+    """
     facts = {
         "first_ts": "Unknown",
         "last_ts": "Unknown",
         "year_assumed": False,
-        "assumed_year": None,
+        "year_inferred": False,
+        "year_value": None,
         "hosts": [],
-        "accepted_logins": [],
-        "all_failed_ips": [],
+        "accepted_with_ip": [],
+        "pam_sessions_no_ip": [],
+        "console_logins": [],
+        "all_failed_sources": [],
+        "failed_counts": Counter(),
+        "krb_failed_sources": set(),
+        "ftp_sources": set(),
         "all_failed_users": [],
         "active_ips": [],
-        "failed_counts": Counter(),
+        "service_counts": Counter(),
+        "su_cron_users": Counter(),
+        "syslog_restarts": 0,
+        "kernel_boots": 0,
+        "last_kernel_boot": None,
     }
     if not events:
         return facts
 
     hosts = set()
     parsed_dts = []
-    failed_ips = set()
+    failed_sources = set()
     failed_users = set()
-    accepted = []
 
     for ev in events:
+        svc = ev.get("service") or "unknown"
+        facts["service_counts"][svc.split("(")[0].split()[0]] += 1
+
         host = ev.get("host")
         if host and host != "unknown":
             hosts.add(host)
-        if ev.get("year_assumed"):
-            facts["year_assumed"] = True
+
         ts = ev.get("timestamp", "Unknown")
         dt = parse_timestamp_to_dt(ts)
         if dt is not None:
             parsed_dts.append((dt, ts, ev))
-            if ev.get("year_assumed") and facts["assumed_year"] is None:
-                facts["assumed_year"] = dt.year
+            if ev.get("year_inferred"):
+                facts["year_inferred"] = True
+                facts["year_value"] = dt.year
+            elif ev.get("year_assumed") and not facts["year_inferred"]:
+                facts["year_assumed"] = True
+                facts["year_value"] = dt.year
 
         etype = ev.get("event")
-        ip = ev.get("ip")
+        src = ev.get("ip")
         user = ev.get("user")
-        if etype in ("failed_login", "invalid_user"):
-            if ip:
-                failed_ips.add(ip)
-                if etype == "failed_login":
-                    facts["failed_counts"][ip] += 1
+
+        if etype in ("failed_login", "invalid_user", "ftp_auth_failure"):
+            if src:
+                failed_sources.add(src)
+                if etype in ("failed_login", "ftp_auth_failure"):
+                    facts["failed_counts"][src] += 1
             if user:
                 failed_users.add(user)
+        elif etype == "kerberos_auth_failure":
+            if src:
+                failed_sources.add(src)
+                facts["krb_failed_sources"].add(src)
+                facts["failed_counts"][src] += 1
+        elif etype == "ftp_connection":
+            if src:
+                facts["ftp_sources"].add(src)
         elif etype == "successful_login":
-            accepted.append({
+            if src:
+                facts["accepted_with_ip"].append({
+                    "timestamp": ts,
+                    "user": user or "unknown",
+                    "ip": src,
+                })
+            elif ev.get("auth_source") == "pam_session":
+                facts["pam_sessions_no_ip"].append({
+                    "timestamp": ts,
+                    "user": user or "unknown",
+                })
+        elif etype == "console_login":
+            facts["console_logins"].append({
                 "timestamp": ts,
-                "user": user or "unknown",
-                "ip": ip or "unknown",
-                "raw_line": ev.get("raw_line", ev.get("message", "")),
+                "user": user or "root",
+                "message": ev.get("message", ""),
             })
+        elif etype == "su_session_opened":
+            if user:
+                facts["su_cron_users"][user] += 1
+        elif etype == "service_restart":
+            facts["syslog_restarts"] += 1
+        elif etype == "kernel_boot":
+            facts["kernel_boots"] += 1
+            facts["last_kernel_boot"] = ts
 
     if parsed_dts:
         parsed_dts.sort(key=lambda item: item[0])
         facts["first_ts"] = parsed_dts[0][1]
         facts["last_ts"] = parsed_dts[-1][1]
         end_dt = parsed_dts[-1][0]
-        # Flag attacking IPs still active within the last 5 minutes of the log
-        recent_ips = {
+        recent_sources = {
             ev["ip"]
             for dt, _, ev in parsed_dts
-            if ev.get("event") == "failed_login"
+            if ev.get("event") in ("failed_login", "kerberos_auth_failure", "ftp_auth_failure")
             and ev.get("ip")
             and (end_dt - dt).total_seconds() <= 300
         }
-        facts["active_ips"] = sorted(recent_ips, key=lambda ip: facts["failed_counts"][ip], reverse=True)
+        facts["active_ips"] = sorted(recent_sources, key=lambda ip: facts["failed_counts"][ip], reverse=True)
 
     facts["hosts"] = sorted(hosts)
-    facts["accepted_logins"] = accepted
-    facts["all_failed_ips"] = sorted(failed_ips, key=lambda ip: facts["failed_counts"][ip], reverse=True)
+    facts["all_failed_sources"] = sorted(failed_sources, key=lambda ip: facts["failed_counts"][ip], reverse=True)
     facts["all_failed_users"] = sorted(failed_users)
     return facts
 
 
 def _build_verdict(threats: List[dict], facts: dict) -> str:
     compromise_threats = [t for t in threats if t.get("threat") == "Brute Force Compromise"]
-    accepted = facts["accepted_logins"]
-    failed_ip_set = set(facts["all_failed_ips"])
+    accepted_ip = facts["accepted_with_ip"]
+    pam_no_ip = facts["pam_sessions_no_ip"]
+    console = facts["console_logins"]
+    failed_set = set(facts["all_failed_sources"])
+    failed_user_set = {u.lower() for u in facts["all_failed_users"]}
 
     if compromise_threats:
         c = compromise_threats[0]
         return (
-            f"**LIKELY COMPROMISE:** Account `{c.get('user') or 'unknown'}` logged in from attacking IP "
+            f"**LIKELY COMPROMISE:** Account `{c.get('user') or 'unknown'}` logged in from attacking source "
             f"`{c.get('ip') or 'unknown'}` after {c.get('failed_attempts') or 0} failed attempts."
         )
 
-    if accepted:
-        legit_candidates = [a for a in accepted if a["ip"] not in failed_ip_set]
-        if legit_candidates:
+    parts = []
+    if accepted_ip:
+        legit = [a for a in accepted_ip if a["ip"] not in failed_set]
+        if legit:
             details = "; ".join(
                 f"`{a['user']}` from `{a['ip']}` at `{a['timestamp']}` (0 prior failed attempts)"
-                for a in legit_candidates[:5]
+                for a in legit[:5]
             )
-            return (
-                f"**No successful login seen from the brute-force sources.** "
-                f"{len(legit_candidates)} successful login(s) need owner verification: {details}."
+            parts.append(
+                f"No successful login seen from the brute-force sources. "
+                f"{len(legit)} successful login(s) need owner verification: {details}."
             )
+
+    if pam_no_ip:
+        by_user = Counter(s["user"] for s in pam_no_ip)
+        desc = ", ".join(
+            f"`{u}` ({cnt} session{'s' if cnt != 1 else ''}"
+            f"{' — also targeted by failed logins' if u.lower() in failed_user_set else ''})"
+            for u, cnt in by_user.most_common(5)
+        )
+        parts.append(
+            f"**{len(pam_no_ip)} successful sshd PAM login session(s) observed (source IP NOT logged — needs verification):** "
+            f"{desc}. Cannot determine whether malicious without source IPs."
+        )
+
+    if console:
+        c_desc = ", ".join(f"`{c['user']}` at `{c['timestamp']}`" for c in console[:3])
+        parts.append(f"{len(console)} local console login(s) observed ({c_desc}).")
+
+    if parts:
+        return " ".join(parts)
 
     return "**No successful login observed** in this log file."
 
@@ -131,6 +200,7 @@ def _build_incident_context(
     timeline: List[dict],
     incidents: Optional[List[dict]] = None,
     events: Optional[List[dict]] = None,
+    campaigns: Optional[List[dict]] = None,
 ) -> str:
     facts = _extract_telemetry_facts(events)
     lines: List[str] = [
@@ -140,32 +210,22 @@ def _build_incident_context(
     ]
     if facts["active_ips"]:
         lines.append(f"ONGOING ACTIVITY AT LOG END (last 5 min): {', '.join(facts['active_ips'][:5])}")
-    lines.append("")
-
-    if incidents:
-        lines.append("CORRELATED INCIDENTS")
-        for inc in incidents[:8]:
-            stages = " -> ".join(inc.get("kill_chain_stages") or [])
-            lines.append(
-                f"- {inc.get('id')}: {inc.get('title')} | {inc.get('severity')} ({inc.get('risk_score')}/100) | {inc.get('summary', '')}"
-                + (f" | stages={stages}" if stages else "")
-            )
-        lines.append("")
-
-    lines.append("THREATS")
+    if campaigns:
+        lines.append("\nCAMPAIGNS")
+        for camp in campaigns:
+            lines.append(f"- {camp['name']}: {camp['summary']}")
+    lines.append("\nTHREATS")
     for threat in threats:
         src_tag = threat.get("detection_source", "rule_engine")
         lines.append(
             f"- {threat.get('threat', 'Unknown')} [{src_tag}] | {threat.get('severity')} ({threat.get('risk_score')}/100) | "
             f"MITRE={threat.get('mitre_id')} | IP={threat.get('ip')} | User={threat.get('user')} | {threat.get('details', '')[:220]}"
         )
-
     lines.append("\nTIMELINE (up to 40 key events)")
     for step in timeline[:40]:
         actor = f" user={step['user']}" if step.get("user") else ""
         src = f" ip={step['ip']}" if step.get("ip") else ""
         lines.append(f"- {step.get('timestamp', 'Unknown')} [{step.get('severity', 'Low')}]{actor}{src}: {step.get('description', '')}")
-
     return "\n".join(lines)
 
 
@@ -184,15 +244,24 @@ def build_deterministic_report(
     incidents: Optional[List[dict]] = None,
     rag_sources: Optional[List[dict]] = None,
     events: Optional[List[dict]] = None,
+    campaigns: Optional[List[dict]] = None,
 ) -> str:
-    """Analyst-grade structured report with compromise verdict, complete IOCs, and full findings appendix."""
+    """Universal, multi-protocol SOC report with honest verdict, campaign view, separated IPs/hostnames, and full appendix."""
     facts = _extract_telemetry_facts(events)
     verdict = _build_verdict(threats, facts)
 
-    if not threats and not facts["accepted_logins"]:
+    if facts["year_inferred"] and facts["year_value"]:
+        year_note = f" *(year `{facts['year_value']}` inferred from embedded log timestamps)*"
+    elif facts["year_assumed"] and facts["year_value"]:
+        year_note = f" *(year `{facts['year_value']}` assumed — no year present in log)*"
+    else:
+        year_note = ""
+
+    if not threats and not facts["accepted_with_ip"] and not facts["pam_sessions_no_ip"] and not facts["console_logins"]:
         return (
             "## Executive Summary\n\n"
             f"**Verdict:** {verdict}\n\n"
+            f"- **Time Window:** `{facts['first_ts']}` → `{facts['last_ts']}`{year_note}\n"
             "Automated analysis completed with **no security threats or ML anomalies detected**.\n"
         )
 
@@ -201,11 +270,6 @@ def build_deterministic_report(
     ml_count = sum(1 for t in threats if t.get("detection_source") == "ml_isolation_forest")
     max_risk = max((t.get("risk_score", 0) for t in threats), default=0)
 
-    year_note = (
-        f" *(year `{facts['assumed_year']}` assumed — syslog timestamps omit the year)*"
-        if facts["year_assumed"] and facts["assumed_year"]
-        else ""
-    )
     out: List[str] = [
         "## Executive Summary",
         "",
@@ -219,10 +283,16 @@ def build_deterministic_report(
     ]
     if facts["active_ips"]:
         out.append(
-            f"- **Ongoing Activity Warning:** Attacks were still arriving in the final 5 minutes of the log from "
+            "- **Ongoing Activity Warning:** Failures were still arriving in the final 5 minutes of the log from "
             + ", ".join(f"`{ip}` ({facts['failed_counts'][ip]} total failures)" for ip in facts["active_ips"][:5])
             + "."
         )
+
+    # Campaign-level view
+    if campaigns:
+        out.extend(["", "## Campaign Overview", ""])
+        for camp in campaigns:
+            out.append(f"- **{camp['name']}**: {camp['summary']}")
 
     out.extend(["", "## Threat Assessment", ""])
     if incidents:
@@ -239,13 +309,13 @@ def build_deterministic_report(
             )
         out.append("")
 
-    # Show top 10 highest-risk findings inline; ALL findings appear in the Appendix below
     for t in threats[:10]:
         parts = [f"**{t.get('threat', 'Unknown')}** — `{t.get('severity')}` ({t.get('risk_score', 0)}/100)"]
         if t.get("detection_source") == "ml_isolation_forest":
             parts.append("`ML`")
         if t.get("ip"):
-            parts.append(f"IP: `{t['ip']}`")
+            lbl = "IP" if is_ip_address(t["ip"]) else "rhost"
+            parts.append(f"{lbl}: `{t['ip']}`")
         if t.get("user"):
             parts.append(f"User: `{t['user']}`")
         out.append(f"- {' | '.join(parts)}: {t.get('details', '')}")
@@ -263,20 +333,33 @@ def build_deterministic_report(
     for mid, mname, tactic in techniques:
         out.append(f"- **`{mid}` — {mname}** (*{tactic}*)")
     if ml_count:
-        out.append(f"- **ML Behavioral Layer**: `IsolationForest` flagged **{ml_count}** IP profile(s) for review (severity capped by actual failure volume).")
+        out.append(f"- **ML Behavioral Layer**: `IsolationForest` flagged **{ml_count}** source profile(s) for review (severity capped by actual volume/impact).")
 
+    # Recommended Actions (numeric IPs ONLY under firewall block list!)
     out.extend(["", "## Recommended Actions", ""])
-    # Prioritize concrete immediate block list naming top/ongoing IPs first
-    priority_ips = []
-    for ip in facts["active_ips"] + facts["all_failed_ips"]:
-        if ip not in priority_ips and facts["failed_counts"][ip] >= 5:
-            priority_ips.append(ip)
-    if priority_ips:
+    priority_numeric_ips = []
+    priority_hostnames = []
+    for src in facts["active_ips"] + facts["all_failed_sources"]:
+        if facts["failed_counts"][src] < 5:
+            continue
+        if is_ip_address(src):
+            if src not in priority_numeric_ips:
+                priority_numeric_ips.append(src)
+        else:
+            if src not in priority_hostnames:
+                priority_hostnames.append(src)
+
+    if priority_numeric_ips:
         block_list = ", ".join(
             f"`{ip}` ({facts['failed_counts'][ip]} fails{' — ongoing' if ip in facts['active_ips'] else ''})"
-            for ip in priority_ips[:5]
+            for ip in priority_numeric_ips[:6]
         )
-        out.append(f"- **Block Immediately:** Add firewall/fail2ban blocks starting with {block_list}.")
+        out.append(f"- **Block Immediately (Numeric IPs):** Add firewall/fail2ban blocks starting with {block_list}.")
+    if priority_hostnames:
+        host_list = ", ".join(
+            f"`{h}` ({facts['failed_counts'][h]} fails)" for h in priority_hostnames[:5]
+        )
+        out.append(f"- **Resolve Before Blocking (DNS Hostnames):** Resolve to numeric IPs before adding firewall rules: {host_list}.")
 
     added_recs = set()
     for mid, _, _ in techniques:
@@ -284,16 +367,35 @@ def build_deterministic_report(
         if rec and rec not in added_recs:
             added_recs.add(rec)
             out.append(f"- **`{mid}`**: {rec}")
-    if facts["accepted_logins"]:
-        for a in facts["accepted_logins"][:3]:
+    if facts["pam_sessions_no_ip"]:
+        pam_users = sorted({s["user"] for s in facts["pam_sessions_no_ip"]})
+        out.append(
+            f"- **Verify PAM Sessions**: Audit {', '.join(f'`{u}`' for u in pam_users)} "
+            f"(`last`, shell history, authorized keys) and enable OpenSSH `LogLevel VERBOSE` so source IPs are recorded."
+        )
+    elif facts["accepted_with_ip"]:
+        for a in facts["accepted_with_ip"][:3]:
             out.append(f"- **Verify Login**: Confirm with `{a['user']}` whether the login from `{a['ip']}` at `{a['timestamp']}` was authorized.")
+
     if rag_sources:
         out.append("")
         out.append("**Referenced Playbooks (RAG):** " + ", ".join(f"`{s['source_file']}`" for s in rag_sources))
 
-    # Complete IOCs extracted directly from ALL parsed events (never drops low-count IPs or users!)
-    threat_ips = {t["ip"] for t in threats if t.get("ip")}
-    all_ips = sorted(threat_ips | set(facts["all_failed_ips"]), key=lambda ip: facts["failed_counts"][ip], reverse=True)
+    # Complete IOCs — cleanly separated Numeric IPs vs Reverse-DNS Hostnames across ALL protocols
+    threat_sources = {t["ip"] for t in threats if t.get("ip")}
+    all_sources = threat_sources | set(facts["all_failed_sources"]) | facts["krb_failed_sources"]
+    numeric_ips = sorted(
+        (s for s in all_sources if is_ip_address(s)),
+        key=lambda s: facts["failed_counts"][s],
+        reverse=True,
+    )
+    hostnames = sorted(
+        (s for s in all_sources if not is_ip_address(s)),
+        key=lambda s: facts["failed_counts"][s],
+        reverse=True,
+    )
+    ftp_only_ips = sorted(facts["ftp_sources"] - all_sources)
+
     threat_users = {
         u
         for t in threats
@@ -303,26 +405,39 @@ def build_deterministic_report(
     all_users = sorted(threat_users | set(facts["all_failed_users"]))
 
     out.extend(["", "## Indicators of Compromise", ""])
-    if all_ips:
-        out.append(f"- **Source IPs ({len(all_ips)}):** {', '.join(f'`{ip}`' for ip in all_ips)}")
+    if numeric_ips:
+        out.append(f"- **Source IPs ({len(numeric_ips)}):** {', '.join(f'`{ip}`' for ip in numeric_ips)}")
+    if hostnames:
+        out.append(f"- **Unresolved Remote Hostnames ({len(hostnames)} — raw `rhost`):** {', '.join(f'`{h}`' for h in hostnames)}")
+    if ftp_only_ips:
+        out.append(f"- **Additional FTP Flood Sources ({len(ftp_only_ips)} — no auth outcome logged):** {', '.join(f'`{ip}`' for ip in ftp_only_ips[:15])}" + (f" *(+{len(ftp_only_ips)-15} more)*" if len(ftp_only_ips) > 15 else ""))
     if all_users:
         out.append(f"- **Targeted / Affected Users ({len(all_users)}):** {', '.join(f'`{u}`' for u in all_users)}")
-    if not all_ips and not all_users:
-        out.append("- No IP or username IOCs extracted.")
+    if not numeric_ips and not hostnames and not all_users:
+        out.append("- No IP, hostname, or username IOCs extracted.")
 
-    # Full Appendix listing EVERY finding (no truncation)
-    out.extend([
-        "",
-        f"## Appendix — All Findings ({len(threats)})",
-        "",
-    ])
+    # Operational / Coverage Notes (service mix, routine su cron, syslogd restarts, kernel boots)
+    out.extend(["", "## Operational & Coverage Notes", ""])
+    if facts["service_counts"]:
+        top_svcs = ", ".join(f"`{svc}` ({cnt})" for svc, cnt in facts["service_counts"].most_common(8))
+        out.append(f"- **Parsed Service Breakdown:** {top_svcs}.")
+    if facts["su_cron_users"]:
+        su_desc = ", ".join(f"`{u}` ({cnt} sessions)" for u, cnt in facts["su_cron_users"].most_common(5))
+        out.append(f"- **Routine Local `su` Sessions Excluded From Threat Verdict:** {su_desc} (consistent with scheduled cron jobs).")
+    if facts["syslog_restarts"]:
+        out.append(f"- **`syslogd` Restarts:** {facts['syslog_restarts']} restart event(s) observed (typically routine log rotation unless unexpected).")
+    if facts["kernel_boots"]:
+        out.append(f"- **Kernel Boot Events:** {facts['kernel_boots']} boot/version line(s) logged (last seen `{facts['last_kernel_boot']}`).")
+
+    # Full Appendix — every single finding
+    out.extend(["", f"## Appendix — All Findings ({len(threats)})", ""])
     for idx, t in enumerate(threats, start=1):
         fs = t.get("first_seen") or t.get("timestamp") or "Unknown"
         ls = t.get("last_seen") or fs
         window = fs if fs == ls else f"{fs} → {ls}"
         out.append(
             f"{idx}. **[{t.get('severity', 'Low')} {t.get('risk_score', 0)}/100] {t.get('threat', 'Unknown')}** "
-            f"| IP: `{t.get('ip') or 'host'}` | User: `{t.get('user') or '—'}` | Window: `{window}` — {t.get('details', '')}"
+            f"| Source: `{t.get('ip') or 'host'}` | User: `{t.get('user') or '—'}` | Window: `{window}` — {t.get('details', '')}"
         )
 
     return "\n".join(out)
@@ -373,18 +488,20 @@ async def investigate_incident(
     incidents: Optional[List[dict]] = None,
     rag_sources: Optional[List[dict]] = None,
     events: Optional[List[dict]] = None,
+    campaigns: Optional[List[dict]] = None,
 ) -> Tuple[str, str, Optional[str]]:
-    """
-    Generate an incident investigation report grounded in retrieved RAG playbooks
-    and deterministic telemetry facts (verdict, time window, host, all IOCs, appendix).
-    """
     provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
     timeout_s = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
 
     if provider == "none":
         return (
             build_deterministic_report(
-                threats, timeline, incidents=incidents, rag_sources=rag_sources, events=events
+                threats,
+                timeline,
+                incidents=incidents,
+                rag_sources=rag_sources,
+                events=events,
+                campaigns=campaigns,
             ),
             "deterministic_fallback",
             None,
@@ -392,7 +509,9 @@ async def investigate_incident(
 
     prompt = INVESTIGATION_PROMPT.format(
         playbook_context=_build_playbook_context(rag_sources),
-        incident_data=_build_incident_context(threats, timeline, incidents=incidents, events=events),
+        incident_data=_build_incident_context(
+            threats, timeline, incidents=incidents, events=events, campaigns=campaigns
+        ),
     )
 
     try:
@@ -402,7 +521,7 @@ async def investigate_incident(
             return await _call_ollama(prompt, timeout_s), "ollama", None
         return (
             build_deterministic_report(
-                threats, timeline, incidents=incidents, rag_sources=rag_sources, events=events
+                threats, timeline, incidents=incidents, rag_sources=rag_sources, events=events, campaigns=campaigns
             ),
             "deterministic_fallback",
             f"Unknown LLM_PROVIDER '{provider}'; used structured fallback report.",
@@ -410,7 +529,7 @@ async def investigate_incident(
     except Exception as exc:
         return (
             build_deterministic_report(
-                threats, timeline, incidents=incidents, rag_sources=rag_sources, events=events
+                threats, timeline, incidents=incidents, rag_sources=rag_sources, events=events, campaigns=campaigns
             ),
             "deterministic_fallback",
             f"AI provider ({provider}) unavailable ({type(exc).__name__}: {exc}). Returned structured fallback report.",

@@ -1,3 +1,4 @@
+from collections import defaultdict
 from typing import Dict, List, Set
 
 # Real MITRE ATT&CK kill-chain stages only (ML "Behavioral Anomaly" is a detection method, not a stage)
@@ -8,9 +9,9 @@ KILL_CHAIN_ORDER = [
     "Privilege Escalation",
     "Persistence",
     "Defense Evasion",
+    "Impact",
 ]
 
-# Never merge two unrelated source IPs simply because both tried a common username
 GENERIC_USERNAMES = {
     "root", "admin", "administrator", "guest", "test", "user", "user1",
     "ubuntu", "debian", "centos", "oracle", "postgres", "mysql", "ftp",
@@ -30,9 +31,9 @@ def _normalize_stages(tactic: str) -> List[str]:
 def correlate_incidents(threats: List[dict]) -> List[dict]:
     """
     Correlate alerts into Incident groups ONLY when there is concrete shared evidence:
-      - Same source IP, OR
-      - Post-exploitation host activity (no IP) following a confirmed compromise.
-    Unrelated IPs are never merged just because both guessed common accounts like 'root'.
+      - Same source IP/rhost, OR
+      - Post-exploitation host activity (no IP) following a confirmed compromise, OR
+      - Same specific non-generic compromised account.
     """
     if not threats:
         return []
@@ -63,7 +64,6 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
             else:
                 ip_to_idx[ip] = i
 
-        # Only merge by username if it's a specific non-generic compromised account
         user = (t.get("user") or "").strip()
         if user and user.lower() not in GENERIC_USERNAMES and t.get("threat") in {
             "Brute Force Compromise", "Impossible Travel", "Privilege Escalation"
@@ -77,7 +77,6 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
         if t.get("threat") in {"Brute Force Compromise"}:
             compromise_indices.append(i)
 
-    # Link host-level post-exploitation events (no IP) to the primary compromise chain
     if compromise_indices:
         anchor = compromise_indices[0]
         for i, t in enumerate(threats):
@@ -128,9 +127,9 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
             title = members[0].get("threat", "Security Incident")
 
         link_basis = (
-            f"Shared IP {', '.join(source_ips)}"
+            f"Shared source {source_ips[0]}"
             if len(source_ips) == 1
-            else (f"Linked IPs {', '.join(source_ips[:3])}" if source_ips else "Host-level events")
+            else (f"Linked sources {', '.join(source_ips[:3])}" if source_ips else "Host-level events")
         )
         summary = (
             f"{link_basis} — {len(members)} finding(s)"
@@ -154,3 +153,65 @@ def correlate_incidents(threats: List[dict]) -> List[dict]:
 
     incidents.sort(key=lambda inc: (inc["risk_score"], inc["threat_count"]), reverse=True)
     return incidents
+
+
+def build_campaigns(threats: List[dict]) -> List[dict]:
+    """
+    Aggregate distributed campaign-level patterns across multiple sources
+    (without falsely claiming individual attackers are linked to one operator).
+    """
+    campaigns: List[dict] = []
+
+    # 1. Distributed account-targeting campaigns (>= 3 distinct sources hitting same user)
+    by_user_sources: Dict[str, Set[str]] = defaultdict(set)
+    by_user_fails: Dict[str, int] = defaultdict(int)
+    for t in threats:
+        if t.get("threat") in {"Brute Force Attack", "FTP Brute Force"} and t.get("ip") and t.get("user"):
+            u = t["user"]
+            by_user_sources[u].add(t["ip"])
+            by_user_fails[u] += int(t.get("failed_attempts") or 0)
+
+    for user, srcs in sorted(by_user_sources.items(), key=lambda x: len(x[1]), reverse=True):
+        if len(srcs) >= 3:
+            campaigns.append({
+                "name": f"Distributed '{user}' Password Guessing",
+                "pattern": "credential_campaign",
+                "source_count": len(srcs),
+                "total_events": by_user_fails[user],
+                "target": user,
+                "summary": (
+                    f"{len(srcs)} distinct source(s) independently targeted '{user}' "
+                    f"with {by_user_fails[user]} failed attempts (campaign view — not assumed same operator)."
+                ),
+            })
+
+    # 2. Multi-source FTP flood campaign
+    ftp_sources = [t for t in threats if t.get("threat") == "FTP Connection Flood"]
+    if len(ftp_sources) >= 2:
+        total_conns = sum(int(t.get("event_count") or 0) for t in ftp_sources)
+        campaigns.append({
+            "name": "Multi-Source FTP Connection Flooding",
+            "pattern": "ftp_flood_campaign",
+            "source_count": len(ftp_sources),
+            "total_events": total_conns,
+            "target": "ftpd",
+            "summary": (
+                f"{len(ftp_sources)} source(s) generated {total_conns} FTP connections "
+                f"(login outcomes not logged)."
+            ),
+        })
+
+    # 3. Kerberos auth campaign
+    krb_sources = [t for t in threats if t.get("threat") == "Kerberos Auth Failure Burst"]
+    if krb_sources:
+        total_krb = sum(int(t.get("failed_attempts") or 0) for t in krb_sources)
+        campaigns.append({
+            "name": "Kerberos (klogind) Authentication Failures",
+            "pattern": "kerberos_campaign",
+            "source_count": len(krb_sources),
+            "total_events": total_krb,
+            "target": "klogind",
+            "summary": f"{len(krb_sources)} source(s) generated {total_krb} Kerberos authentication failures.",
+        })
+
+    return campaigns
