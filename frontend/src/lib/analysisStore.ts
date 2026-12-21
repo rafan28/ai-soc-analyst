@@ -3,7 +3,9 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import type {
   AnalysisSummary,
   AnalyzeResponse,
+  IncidentGroup,
   MitreTechnique,
+  RagSource,
   ReportSource,
   Severity,
   Threat,
@@ -20,6 +22,8 @@ const SEVERITY_RANK: Record<Severity, number> = {
 
 type AnalysisState = {
   threats: Threat[];
+  incidents: IncidentGroup[];
+  ragSources: RagSource[];
   timeline: TimelineEvent[];
   aiReport: string;
   reportSource?: ReportSource;
@@ -67,6 +71,8 @@ export const useAnalysisStore = create<AnalysisState>()(
   persist(
     (set) => ({
       threats: [],
+      incidents: [],
+      ragSources: [],
       timeline: [],
       aiReport: "",
       hasAnalyzed: false,
@@ -90,6 +96,8 @@ export const useAnalysisStore = create<AnalysisState>()(
       ),
       partialize: (state) => ({
         threats: state.threats,
+        incidents: state.incidents,
+        ragSources: state.ragSources,
         timeline: state.timeline,
         aiReport: state.aiReport,
         reportSource: state.reportSource,

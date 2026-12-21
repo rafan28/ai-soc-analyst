@@ -54,8 +54,15 @@ function ThreatsPage() {
                     className="glass-panel flex flex-col rounded-xl p-5 transition-colors hover:border-primary/40"
                   >
                     <div className="flex items-start justify-between">
-                      <div className="grid h-10 w-10 place-items-center rounded-lg bg-primary/10 text-primary">
-                        <ShieldAlert className="h-5 w-5" />
+                      <div className="flex items-center gap-2">
+                        <div className="grid h-10 w-10 place-items-center rounded-lg bg-primary/10 text-primary">
+                          <ShieldAlert className="h-5 w-5" />
+                        </div>
+                        {threat.detectionSource === "ml_isolation_forest" && (
+                          <span className="rounded-md border border-accent/40 bg-accent/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-accent">
+                            ML Anomaly
+                          </span>
+                        )}
                       </div>
                       <SeverityBadge severity={threat.severity} />
                     </div>

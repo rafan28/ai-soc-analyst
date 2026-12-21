@@ -2,12 +2,16 @@ export type Severity = "critical" | "high" | "medium" | "low" | "unknown";
 
 export type ReportSource = "ollama" | "gemini" | "deterministic_fallback";
 
+export type DetectionSource = "rule_engine" | "ml_isolation_forest";
+
 export interface Threat {
   id: string;
   name: string;
   severity: Severity;
   riskScore?: number;
   confidence?: "high" | "medium" | "low";
+  detectionSource?: DetectionSource;
+  anomalyScore?: number;
   sourceIp?: string;
   user?: string;
   users?: string[];
@@ -32,6 +36,28 @@ export interface TimelineEvent {
   mitreId?: string;
 }
 
+export interface RagSource {
+  sourceFile: string;
+  title: string;
+  mitreId?: string;
+  relevanceScore: number;
+  excerpt: string;
+}
+
+export interface IncidentGroup {
+  id: string;
+  title: string;
+  severity: Severity;
+  riskScore: number;
+  threatCount: number;
+  killChainStages: string[];
+  sourceIps: string[];
+  affectedUsers: string[];
+  mitreTechniques: string[];
+  threatIds: string[];
+  summary: string;
+}
+
 export interface MitreTechnique {
   id: string;
   name?: string;
@@ -44,6 +70,8 @@ export interface AnalysisSummary {
   totalLines: number;
   parsedEvents: number;
   totalThreats: number;
+  mlAnomaliesCount: number;
+  incidentsCount: number;
   criticalCount: number;
   highCount: number;
   mediumCount: number;
@@ -55,6 +83,8 @@ export interface AnalysisSummary {
 
 export interface AnalyzeResponse {
   threats: Threat[];
+  incidents: IncidentGroup[];
+  ragSources: RagSource[];
   timeline: TimelineEvent[];
   aiReport: string;
   reportSource?: ReportSource;

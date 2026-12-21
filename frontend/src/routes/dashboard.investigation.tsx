@@ -206,6 +206,34 @@ function InvestigationPage() {
                   </div>
                 </div>
               )}
+              {state.ragSources.length > 0 && (
+                <div className="glass-panel rounded-xl p-5">
+                  <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    <Sparkles className="h-3.5 w-3.5 text-primary" />
+                    Retrieved playbooks (RAG)
+                  </h3>
+                  <div className="mt-3 space-y-2.5">
+                    {state.ragSources.map((src) => (
+                      <div
+                        key={`${src.sourceFile}-${src.title}`}
+                        className="rounded-lg border border-border bg-card/50 p-2.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-mono text-[11px] font-semibold text-primary">
+                            {src.sourceFile}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                            {Math.round(src.relevanceScore * 100)}%
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
+                          {src.title}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {sourceIps.length > 0 && (
                 <div className="glass-panel rounded-xl p-5">
                   <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
