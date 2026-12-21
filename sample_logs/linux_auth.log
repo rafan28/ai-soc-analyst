@@ -1,0 +1,4 @@
+Jun 10 10:00:01 server sshd[123]: Failed password for root from 192.168.1.5 port 22 ssh2
+Jun 10 10:00:05 server sshd[124]: Failed password for admin from 192.168.1.5 port 22 ssh2
+Jun 10 10:00:08 server sshd[125]: Failed password for user from 192.168.1.5 port 22 ssh2
+Jun 10 10:00:10 server sshd[126]: Accepted password for root from 192.168.1.5 port 22 ssh2

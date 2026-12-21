@@ -1,0 +1,13 @@
+Jun 18 14:01:22 server1 sshd[10432]: Accepted password for root from 192.168.1.50 port 54322 ssh2
+Jun 18 14:02:01 server1 sshd[10435]: pam_unix(sshd:session): session opened for user root by (uid=0)
+Jun 18 15:20:11 server1 sshd[11201]: Failed password for invalid user admin from 185.220.101.5 port 49152 ssh2
+Jun 18 15:20:13 server1 sshd[11203]: Failed password for invalid user admin from 185.220.101.5 port 49154 ssh2
+Jun 18 15:20:15 server1 sshd[11205]: Failed password for invalid user admin from 185.220.101.5 port 49156 ssh2
+Jun 18 15:20:18 server1 sshd[11207]: Failed password for invalid user support from 185.220.101.5 port 49158 ssh2
+Jun 18 15:20:20 server1 sshd[11209]: Failed password for invalid user user1 from 185.220.101.5 port 49160 ssh2
+Jun 18 15:20:22 server1 sshd[11211]: Failed password for invalid user backup from 185.220.101.5 port 49162 ssh2
+Jun 18 15:20:25 server1 sshd[11213]: Failed password for root from 185.220.101.5 port 49164 ssh2
+Jun 18 15:20:28 server1 sshd[11215]: Failed password for root from 185.220.101.5 port 49166 ssh2
+Jun 18 15:20:31 server1 sshd[11217]: Accepted password for root from 185.220.101.5 port 49168 ssh2
+Jun 18 15:20:32 server1 sshd[11219]: pam_unix(sshd:session): session opened for user root by (uid=0)
+Jun 18 15:22:00 server1 sshd[11230]: Received disconnect from 185.220.101.5 port 49168:11: user request
