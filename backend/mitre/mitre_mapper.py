@@ -1,54 +1,70 @@
-# Expanded to cover common authentication, web scan, and system persistence threats
+from typing import List
+
 MITRE_MAPPING = {
     "Brute Force Attack": {
         "id": "T1110",
-        "name": "Brute Force"
+        "name": "Brute Force",
+        "tactic": "Credential Access",
+    },
+    "Brute Force Compromise": {
+        "id": "T1078",
+        "name": "Valid Accounts",
+        "tactic": "Initial Access",
     },
     "Impossible Travel": {
         "id": "T1078",
-        "name": "Valid Accounts"
+        "name": "Valid Accounts",
+        "tactic": "Defense Evasion / Initial Access",
     },
     "Privilege Escalation": {
         "id": "T1548.003",
-        "name": "Abuse Elevation Control Mechanism: Sudo"
+        "name": "Abuse Elevation Control Mechanism: Sudo and Sudo Caching",
+        "tactic": "Privilege Escalation",
     },
     "Log Clearing": {
         "id": "T1070.002",
-        "name": "Indicator Removal: Clear Linux Logs"
+        "name": "Indicator Removal: Clear Linux or Mac System Logs",
+        "tactic": "Defense Evasion",
     },
     "Web Application Exploit": {
         "id": "T1190",
-        "name": "Exploit Public-Facing Application"
+        "name": "Exploit Public-Facing Application",
+        "tactic": "Initial Access",
     },
     "Vulnerability Scanning": {
         "id": "T1595.002",
-        "name": "Active Scanning: Vulnerability Scanning"
+        "name": "Active Scanning: Vulnerability Scanning",
+        "tactic": "Reconnaissance",
     },
     "Persistence via Cron Job": {
         "id": "T1053.003",
-        "name": "Scheduled Task/Job: Cron"
+        "name": "Scheduled Task/Job: Cron",
+        "tactic": "Persistence",
     },
     "SSH Key Manipulation": {
         "id": "T1098.004",
-        "name": "Account Manipulation: SSH Authorized Keys"
-    }
+        "name": "Account Manipulation: SSH Authorized Keys",
+        "tactic": "Persistence",
+    },
 }
 
-def map_mitre(threats: list) -> list:
-    """
-    Safely maps detected threats to their corresponding MITRE ATT&CK IDs and Names.
-    """
+
+def map_mitre(threats: List[dict]) -> List[dict]:
+    """Safely maps detected threats to MITRE ATT&CK technique IDs, names, and tactics."""
     if not threats:
         return []
 
-    for threat in threats:
-        # Use .get() to prevent KeyError if the key 'threat' is missing
-        attack_type = threat.get("threat")
-        
-        # Look up the technique, defaulting to unknown if not found
-        mapping = MITRE_MAPPING.get(attack_type, {"id": "Unknown", "name": "Unknown"})
-        
+    for idx, threat in enumerate(threats):
+        attack_type = threat.get("threat", "Unknown")
+        mapping = MITRE_MAPPING.get(
+            attack_type,
+            {"id": "Unknown", "name": "Unknown", "tactic": "Unknown"},
+        )
         threat["mitre_id"] = mapping["id"]
         threat["mitre_name"] = mapping["name"]
-            
+        threat["mitre_tactic"] = mapping["tactic"]
+        if not threat.get("id"):
+            slug = attack_type.lower().replace(" ", "-")
+            threat["id"] = f"{slug}-{idx + 1}"
+
     return threats
