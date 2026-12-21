@@ -23,6 +23,8 @@ class ThreatFinding(BaseModel):
     severity: SeverityLevel = "Low"
     risk_score: int = Field(default=0, ge=0, le=100)
     confidence: Literal["high", "medium", "low"] = "medium"
+    detection_source: Literal["rule_engine", "ml_isolation_forest"] = "rule_engine"
+    anomaly_score: Optional[float] = Field(default=None, ge=0, le=100)
     ip: Optional[str] = None
     user: Optional[str] = None
     users: Optional[List[str]] = None
@@ -47,10 +49,34 @@ class TimelineEvent(BaseModel):
     mitre_id: Optional[str] = None
 
 
+class RagSource(BaseModel):
+    source_file: str
+    title: str
+    mitre_id: Optional[str] = None
+    relevance_score: float = 0.0
+    excerpt: str = ""
+
+
+class IncidentGroup(BaseModel):
+    id: str
+    title: str
+    severity: SeverityLevel = "Low"
+    risk_score: int = Field(default=0, ge=0, le=100)
+    threat_count: int = 0
+    kill_chain_stages: List[str] = Field(default_factory=list)
+    source_ips: List[str] = Field(default_factory=list)
+    affected_users: List[str] = Field(default_factory=list)
+    mitre_techniques: List[str] = Field(default_factory=list)
+    threat_ids: List[str] = Field(default_factory=list)
+    summary: str = ""
+
+
 class AnalysisSummary(BaseModel):
     total_lines: int = 0
     parsed_events: int = 0
     total_threats: int = 0
+    ml_anomalies_count: int = 0
+    incidents_count: int = 0
     critical_count: int = 0
     high_count: int = 0
     medium_count: int = 0
@@ -65,6 +91,8 @@ class AnalyzeResponse(BaseModel):
     filename: str
     summary: AnalysisSummary
     threats: List[ThreatFinding]
+    incidents: List[IncidentGroup] = Field(default_factory=list)
+    rag_sources: List[RagSource] = Field(default_factory=list)
     timeline: List[TimelineEvent]
     ai_report: str
     report_source: Literal["ollama", "gemini", "deterministic_fallback"] = "deterministic_fallback"

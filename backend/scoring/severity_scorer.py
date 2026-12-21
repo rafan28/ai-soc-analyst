@@ -11,6 +11,7 @@ BASE_RISK_SCORES = {
     "Web Application Exploit": 68,
     "Brute Force Attack": 48,
     "Vulnerability Scanning": 42,
+    "Anomalous IP Behavior": 60,
 }
 
 
@@ -32,6 +33,9 @@ def score_severity(threats: List[dict]) -> List[dict]:
     for threat in threats:
         attack_type = threat.get("threat", "")
         score = BASE_RISK_SCORES.get(attack_type, 35)
+
+        if attack_type == "Anomalous IP Behavior" and isinstance(threat.get("anomaly_score"), (int, float)):
+            score = int(round(max(45.0, min(92.0, float(threat["anomaly_score"])))))
 
         failed_attempts = threat.get("failed_attempts")
         if isinstance(failed_attempts, int):

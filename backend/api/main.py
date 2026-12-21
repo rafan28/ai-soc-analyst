@@ -5,6 +5,7 @@ from typing import List
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.correlation.correlator import correlate_incidents
 from backend.detectors.bruteforce_detector import detect_bruteforce
 from backend.detectors.cron_persistence_detector import detect_cron_persistence
 from backend.detectors.impossible_travel_detector import detect_impossible_travel
@@ -15,8 +16,10 @@ from backend.detectors.vulnerability_scanning_detector import detect_vulnerabili
 from backend.detectors.web_exploit_detector import detect_web_exploit
 from backend.llm.investigator import investigate_incident
 from backend.mitre.mitre_mapper import map_mitre
+from backend.ml.anomaly_detector import detect_anomalies_ml
 from backend.models import AnalysisSummary, AnalyzeResponse, SampleLogInfo
 from backend.parsers.linux_auth_parser import parse_linux_auth_lines
+from backend.rag.retriever import retrieve_playbooks
 from backend.scoring.severity_scorer import score_severity
 from backend.timeline.timeline_generator import generate_timeline
 
@@ -53,7 +56,7 @@ DETECTORS = (
     detect_web_exploit,
 )
 
-app = FastAPI(title="AI SOC Analyst Engine", version="1.1.0")
+app = FastAPI(title="AI SOC Analyst Engine", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -64,12 +67,20 @@ app.add_middleware(
 )
 
 
-def _build_summary(total_lines: int, events: List[dict], threats: List[dict]) -> AnalysisSummary:
+def _build_summary(
+    total_lines: int,
+    events: List[dict],
+    threats: List[dict],
+    incidents: List[dict],
+) -> AnalysisSummary:
     counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
+    ml_count = 0
     for t in threats:
         sev = t.get("severity", "Low")
         if sev in counts:
             counts[sev] += 1
+        if t.get("detection_source") == "ml_isolation_forest":
+            ml_count += 1
 
     unique_ips = sorted({t["ip"] for t in threats if t.get("ip")})
     mitre_ids = sorted({t["mitre_id"] for t in threats if t.get("mitre_id") and t["mitre_id"] != "Unknown"})
@@ -78,6 +89,8 @@ def _build_summary(total_lines: int, events: List[dict], threats: List[dict]) ->
         total_lines=total_lines,
         parsed_events=len(events),
         total_threats=len(threats),
+        ml_anomalies_count=ml_count,
+        incidents_count=len(incidents),
         critical_count=counts["Critical"],
         high_count=counts["High"],
         medium_count=counts["Medium"],
@@ -95,22 +108,37 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
 
     events = parse_linux_auth_lines(lines)
 
+    # 1. Deterministic rule engine (8 MITRE detectors)
     threats: List[dict] = []
     for detector in DETECTORS:
         threats.extend(detector(events))
 
+    # 2. Hybrid ML behavioral anomaly layer (IsolationForest)
+    threats.extend(detect_anomalies_ml(events))
+
+    # 3. Score risk, map MITRE ATT&CK, reconstruct timeline, correlate incidents
     threats = score_severity(threats)
     threats = map_mitre(threats)
     timeline = generate_timeline(events)
-    summary = _build_summary(len(lines), events, threats)
+    incidents = correlate_incidents(threats)
+    summary = _build_summary(len(lines), events, threats, incidents)
 
-    ai_report, report_source, ai_warning = await investigate_incident(threats, timeline)
+    # 4. RAG playbook retrieval & investigation report generation
+    rag_sources = retrieve_playbooks(threats, top_k=5)
+    ai_report, report_source, ai_warning = await investigate_incident(
+        threats,
+        timeline,
+        incidents=incidents,
+        rag_sources=rag_sources,
+    )
 
     return AnalyzeResponse(
         success=True,
         filename=filename,
         summary=summary,
         threats=threats,
+        incidents=incidents,
+        rag_sources=rag_sources,
         timeline=timeline,
         ai_report=ai_report,
         report_source=report_source,
@@ -120,15 +148,18 @@ async def _run_analysis(text: str, filename: str) -> AnalyzeResponse:
 
 @app.get("/")
 def home():
-    return {"message": "AI SOC Analyst API Running", "version": "1.1.0"}
+    return {"message": "AI SOC Analyst API Running", "version": "2.0.0"}
 
 
 @app.get("/health")
 def health():
     return {
         "status": "healthy",
+        "version": "2.0.0",
         "llm_provider": os.getenv("LLM_PROVIDER", "ollama"),
         "detectors": len(DETECTORS),
+        "ml_enabled": True,
+        "rag_enabled": True,
     }
 
 
@@ -150,7 +181,6 @@ def list_samples():
 
 @app.post("/analyze/sample/{sample_name}", response_model=AnalyzeResponse)
 async def analyze_sample(sample_name: str):
-    # Prevent path traversal by matching exact filename in SAMPLE_LOGS_DIR
     if "/" in sample_name or "\\" in sample_name or ".." in sample_name or not sample_name.endswith(".log"):
         raise HTTPException(status_code=400, detail="Invalid sample log name.")
 

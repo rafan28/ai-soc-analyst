@@ -18,14 +18,30 @@ MITRE_REMEDIATIONS = {
 }
 
 
-def _build_incident_context(threats: List[dict], timeline: List[dict]) -> str:
-    lines: List[str] = ["THREATS"]
+def _build_incident_context(
+    threats: List[dict],
+    timeline: List[dict],
+    incidents: Optional[List[dict]] = None,
+) -> str:
+    lines: List[str] = []
+
+    if incidents:
+        lines.append("CORRELATED INCIDENTS")
+        for inc in incidents[:5]:
+            stages = " -> ".join(inc.get("kill_chain_stages") or [])
+            lines.append(
+                f"- {inc.get('id')}: {inc.get('title')} | {inc.get('severity')} ({inc.get('risk_score')}/100) | stages={stages}"
+            )
+        lines.append("")
+
+    lines.append("THREATS")
     if not threats:
         lines.append("No threats detected.")
     else:
         for threat in threats:
+            src_tag = threat.get("detection_source", "rule_engine")
             lines.append(
-                f"- Threat: {threat.get('threat', 'Unknown')} | "
+                f"- Threat: {threat.get('threat', 'Unknown')} [{src_tag}] | "
                 f"Severity: {threat.get('severity', 'Unknown')} | "
                 f"Risk Score: {threat.get('risk_score', 0)}/100 | "
                 f"MITRE: {threat.get('mitre_id', 'Unknown')} ({threat.get('mitre_name', 'Unknown')}, {threat.get('mitre_tactic', 'Unknown')})"
@@ -50,15 +66,29 @@ def _build_incident_context(threats: List[dict], timeline: List[dict]) -> str:
     return "\n".join(lines)
 
 
-def build_deterministic_report(threats: List[dict], timeline: List[dict]) -> str:
-    """Structured fallback investigation report generated deterministically without an LLM."""
+def _build_playbook_context(rag_sources: Optional[List[dict]]) -> str:
+    if not rag_sources:
+        return "No playbook excerpts retrieved."
+    blocks = []
+    for src in rag_sources:
+        blocks.append(f"[{src.get('source_file')}] {src.get('title')}\n{src.get('excerpt', '')}")
+    return "\n\n".join(blocks)
+
+
+def build_deterministic_report(
+    threats: List[dict],
+    timeline: List[dict],
+    incidents: Optional[List[dict]] = None,
+    rag_sources: Optional[List[dict]] = None,
+) -> str:
+    """Structured fallback investigation report grounded in correlated incidents and RAG playbooks."""
     if not threats:
         return (
             "## Executive Summary\n\n"
-            "Automated analysis completed with **no security threats detected** in the uploaded log file. "
+            "Automated analysis completed with **no security threats or ML anomalies detected** in the uploaded log file. "
             "Continue monitoring authentication logs and ensure centralized logging is active.\n\n"
             "## Threat Assessment\n\n"
-            "No detections exceeded configured rule thresholds.\n\n"
+            "No detections exceeded rule thresholds or IsolationForest anomaly boundaries.\n\n"
             "## Recommended Actions\n\n"
             "- Maintain regular log review schedules and automated alerting.\n"
             "- Verify SSH hardening (`PasswordAuthentication no`, `PermitRootLogin no`).\n"
@@ -66,6 +96,7 @@ def build_deterministic_report(threats: List[dict], timeline: List[dict]) -> str
 
     critical = [t for t in threats if t.get("severity") == "Critical"]
     high = [t for t in threats if t.get("severity") == "High"]
+    ml_count = sum(1 for t in threats if t.get("detection_source") == "ml_isolation_forest")
     max_risk = max((t.get("risk_score", 0) for t in threats), default=0)
     source_ips = sorted({t["ip"] for t in threats if t.get("ip")})
     users = sorted(
@@ -95,7 +126,8 @@ def build_deterministic_report(threats: List[dict], timeline: List[dict]) -> str
     out: List[str] = [
         "## Executive Summary",
         "",
-        f"Detected **{len(threats)} threat finding(s)** across **{len(timeline)} timeline event(s)** "
+        f"Detected **{len(threats)} threat finding(s)** ({ml_count} ML anomaly alert(s)) across "
+        f"**{len(incidents or [])} correlated incident(s)** and **{len(timeline)} timeline event(s)** "
         f"(**{len(critical)} Critical**, **{len(high)} High**; peak risk score **{max_risk}/100**). "
         f"{compromise_note}",
         "",
@@ -103,10 +135,21 @@ def build_deterministic_report(threats: List[dict], timeline: List[dict]) -> str
         "",
     ]
 
+    if incidents:
+        for inc in incidents[:3]:
+            stages = " → ".join(inc.get("kill_chain_stages") or [])
+            out.append(
+                f"- **{inc.get('id')} — {inc.get('title')}** (`{inc.get('severity')}`, {inc.get('risk_score')}/100): "
+                f"{inc.get('summary', '')}" + (f" Stages: *{stages}*." if stages else "")
+            )
+        out.append("")
+
     for t in threats[:12]:
         parts = [
             f"**{t.get('threat', 'Unknown')}** — `{t.get('severity', 'Unknown')}` ({t.get('risk_score', 0)}/100)",
         ]
+        if t.get("detection_source") == "ml_isolation_forest":
+            parts.append("`ML`")
         if t.get("ip"):
             parts.append(f"IP: `{t['ip']}`")
         if t.get("user"):
@@ -116,6 +159,8 @@ def build_deterministic_report(threats: List[dict], timeline: List[dict]) -> str
     out.extend(["", "## MITRE ATT&CK Analysis", ""])
     for mid, mname, tactic in techniques:
         out.append(f"- **`{mid}` — {mname}** (*{tactic}*)")
+    if ml_count:
+        out.append(f"- **ML Behavioral Layer**: `IsolationForest` flagged **{ml_count}** anomalous IP profile(s) based on multi-feature z-score deviation.")
 
     out.extend(["", "## Recommended Actions", ""])
     added_recs = set()
@@ -124,6 +169,9 @@ def build_deterministic_report(threats: List[dict], timeline: List[dict]) -> str
         if rec and rec not in added_recs:
             added_recs.add(rec)
             out.append(f"- **`{mid}`**: {rec}")
+    if rag_sources:
+        out.append("")
+        out.append("**Referenced Playbooks (RAG):** " + ", ".join(f"`{s['source_file']}`" for s in rag_sources))
     if not added_recs:
         out.append("- Investigate flagged hosts, rotate exposed credentials, and preserve forensic logs.")
 
@@ -183,19 +231,27 @@ async def _call_gemini(prompt: str, timeout_s: float) -> str:
 async def investigate_incident(
     threats: List[dict],
     timeline: List[dict],
+    incidents: Optional[List[dict]] = None,
+    rag_sources: Optional[List[dict]] = None,
 ) -> Tuple[str, str, Optional[str]]:
     """
-    Generate an incident investigation report using the configured LLM provider.
+    Generate an incident investigation report grounded in retrieved RAG playbooks.
     Returns `(report_markdown, report_source, warning_message)`.
-    Gracefully falls back to a deterministic structured report if the LLM is unavailable.
     """
     provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
     timeout_s = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
 
     if provider == "none":
-        return build_deterministic_report(threats, timeline), "deterministic_fallback", None
+        return (
+            build_deterministic_report(threats, timeline, incidents=incidents, rag_sources=rag_sources),
+            "deterministic_fallback",
+            None,
+        )
 
-    prompt = INVESTIGATION_PROMPT.format(incident_data=_build_incident_context(threats, timeline))
+    prompt = INVESTIGATION_PROMPT.format(
+        playbook_context=_build_playbook_context(rag_sources),
+        incident_data=_build_incident_context(threats, timeline, incidents=incidents),
+    )
 
     try:
         if provider == "gemini":
@@ -205,13 +261,13 @@ async def investigate_incident(
             report = await _call_ollama(prompt, timeout_s)
             return report, "ollama", None
         return (
-            build_deterministic_report(threats, timeline),
+            build_deterministic_report(threats, timeline, incidents=incidents, rag_sources=rag_sources),
             "deterministic_fallback",
             f"Unknown LLM_PROVIDER '{provider}'; used structured fallback report.",
         )
     except Exception as exc:
         return (
-            build_deterministic_report(threats, timeline),
+            build_deterministic_report(threats, timeline, incidents=incidents, rag_sources=rag_sources),
             "deterministic_fallback",
             f"AI provider ({provider}) unavailable ({type(exc).__name__}: {exc}). Returned structured fallback report.",
         )

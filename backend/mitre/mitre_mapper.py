@@ -46,6 +46,11 @@ MITRE_MAPPING = {
         "name": "Account Manipulation: SSH Authorized Keys",
         "tactic": "Persistence",
     },
+    "Anomalous IP Behavior": {
+        "id": "Unknown",
+        "name": "Unsupervised Behavioral Anomaly (IsolationForest)",
+        "tactic": "Behavioral Anomaly",
+    },
 }
 
 
